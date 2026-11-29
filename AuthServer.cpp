@@ -118,6 +118,32 @@ struct StringParams
     bool ok() const { return json.is_object() && !nul && bad.empty(); }
 };
 
+// Proof Key for Code Exchange (RFC 7636) on an authorization request. Returns
+// an empty string when the pair is acceptable — both absent, or an S256
+// challenge — and the reason for refusing it otherwise.
+//
+// S256 only. plain puts the verifier itself into the front channel, and a
+// challenge without a method would be plain by default (§4.3). An S256
+// challenge is BASE64URL(SHA256(code_verifier)) without padding, so it is
+// always 43 characters of the base64url alphabet. The challenge is stored with
+// the code; the code_verifier sent to /oauth2/token is compared with it by the
+// database.
+static std::string pkce_error(std::string_view challenge, std::string_view method)
+{
+    static constexpr std::string_view kBase64Url =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    if (challenge.empty() && method.empty())
+        return {};
+    if (challenge.empty())
+        return "code_challenge_method requires code_challenge.";
+    if (method != "S256")
+        return "code_challenge_method must be S256.";
+    if (challenge.size() != 43 || challenge.find_first_not_of(kBase64Url) != std::string_view::npos)
+        return "code_challenge must be 43 base64url characters.";
+    return {};
+}
+
 // Identifies this module in db.session.agent and the event log.
 static constexpr const char* kUserAgent = "AuthServer/2.0";
 
@@ -633,6 +659,8 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
         const auto& state         = req.param("state");
         const auto& prompt        = req.param("prompt");
         const auto& max_age       = req.param("max_age");
+        const auto& code_challenge        = req.param("code_challenge");
+        const auto& code_challenge_method = req.param("code_challenge_method");
 
         if (redirect_uri.empty()) {
             redirect_error(resp, redirect_err, 400, "invalid_request",
@@ -758,6 +786,21 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
             }
         }
 
+        // The client and its redirect_uri are known by now, so a malformed PKCE
+        // pair goes back to the client (RFC 7636 §4.4.1), on every prompt.
+        if (const auto pkce = pkce_error(code_challenge, code_challenge_method); !pkce.empty()) {
+            redirect_client_error(resp, redirect_uri, "invalid_request", pkce, state);
+            return;
+        }
+
+        // The challenge binds a code; a purely implicit response has none, and
+        // accepting it there would let the client believe it is protected.
+        if (!code_challenge.empty() && !wants_code) {
+            redirect_client_error(resp, redirect_uri, "invalid_request",
+                                  "code_challenge applies to response_type=code.", state);
+            return;
+        }
+
         const bool interactive = wants_signin || wants_prompt("secret") ||
                                  wants_prompt("consent") || wants_prompt("select_account");
 
@@ -782,6 +825,9 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
             query += "&max_age=" + url_encode(max_age);
         if (!state.empty())
             query += "&state=" + url_encode(state);
+        if (!code_challenge.empty())
+            query += "&code_challenge=" + url_encode(code_challenge) +
+                     "&code_challenge_method=" + url_encode(code_challenge_method);
 
         // wants_prompt, not prompt == "secret": prompt is a space-separated list, so
         // comparing the whole string means "prompt=secret signin" matches neither
@@ -823,6 +869,9 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
             consent_query += "&max_age=" + url_encode(max_age);
         if (!state.empty())
             consent_query += "&state=" + url_encode(state);
+        if (!code_challenge.empty())
+            consent_query += "&code_challenge=" + url_encode(code_challenge) +
+                             "&code_challenge_method=" + url_encode(code_challenge_method);
 
         // Where the consent screen lives. There is deliberately no fallback path:
         // guessing one sends the browser to a URL on whichever host it happened to
@@ -846,7 +895,8 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
                 issue_authorization_code(req, resp, session, client_id, redirect_uri,
                                          scope, state, access_type,
                                          redirect_login, consent_page, redirect_err,
-                                         /* consent */ false, max_age, silent);
+                                         /* consent */ false, max_age, silent,
+                                         code_challenge);
                 return;
             }
         }
@@ -1083,6 +1133,17 @@ void AuthServer::do_post(const HttpRequest& req, HttpResponse& resp)
 
 void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
 {
+    // Parameters in the entity body only (RFC 6749 §3.2), for every grant:
+    // content_to_json falls back to the query string when the body is empty,
+    // and neither a client secret, a password nor a code_verifier belongs in a
+    // URL — it ends up in access logs and proxies on the way.
+    if (req.body.empty()) {
+        reply_oauth2_error(resp, HttpStatus::bad_request,
+                           "invalid_request",
+                           "The request parameters must be sent in the body.");
+        return;
+    }
+
     auto json = content_to_json(req);
 
     StringParams params(json);
@@ -1112,16 +1173,6 @@ void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
             reply_oauth2_error(resp, HttpStatus::bad_request,
                                "unsupported_grant_type",
                                "The JWT bearer grant is not enabled.");
-            return;
-        }
-
-        // Parameters in the entity body only (RFC 6749 §3.2): content_to_json
-        // falls back to the query string when the body is empty, and a client
-        // secret does not belong in a URL.
-        if (req.body.empty()) {
-            reply_oauth2_error(resp, HttpStatus::bad_request,
-                               "invalid_request",
-                               "The request parameters must be sent in the body.");
             return;
         }
 
@@ -1291,11 +1342,24 @@ void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
             }
         }
 
+        // A client that cannot keep a secret — a native application — exchanges
+        // its code and refreshes its tokens without one (RFC 6749 §2.1, RFC 8252
+        // §8.4). Whether a client is such a public one is the database's to say:
+        // it holds the flag, requires PKCE for its code, and refuses the secret
+        // that is missing here to every client without the flag. So only these
+        // two grants, and only for a client of this installation, go on to the
+        // database without a secret; every other request is answered as before.
+        const bool public_grant =
+            grant_type == "authorization_code" || grant_type == "refresh_token";
+
         if (auth_password.empty()) {
-            reply_oauth2_error(resp, HttpStatus::bad_request,
-                               "invalid_request",
-                               "Parameter value client_secret cannot be empty.");
-            return;
+            const auto* app = providers_.find_by_client_id(auth_username);
+            if (!public_grant || app == nullptr || app->external) {
+                reply_oauth2_error(resp, HttpStatus::bad_request,
+                                   "invalid_request",
+                                   "Parameter value client_secret cannot be empty.");
+                return;
+            }
         }
     }
 
@@ -1868,6 +1932,8 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
     const auto response_type = params.get("response_type", "code");
     const auto token_form    = params.get("consent_token");
     const auto max_age       = params.get("max_age");
+    const auto code_challenge        = params.get("code_challenge");
+    const auto code_challenge_method = params.get("code_challenge_method");
 
     if (!params.ok()) {
         redirect_error(resp, redirect_err, 400, "invalid_request", params.message());
@@ -1897,6 +1963,13 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
     if (!access_type.empty() && access_type != "online" && access_type != "offline") {
         redirect_client_error(resp, redirect_uri, "invalid_request",
                               "Invalid access_type.", state);
+        return;
+    }
+
+    // Checked again: the consent screen posts what it was given, and this is a
+    // request of its own.
+    if (const auto pkce = pkce_error(code_challenge, code_challenge_method); !pkce.empty()) {
+        redirect_client_error(resp, redirect_uri, "invalid_request", pkce, state);
         return;
     }
 
@@ -1963,6 +2036,9 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
         query += "&scope=" + url_encode(scope);
     if (!state.empty())
         query += "&state=" + url_encode(state);
+    if (!code_challenge.empty())
+        query += "&code_challenge=" + url_encode(code_challenge) +
+                 "&code_challenge_method=" + url_encode(code_challenge_method);
 
     // Same reasoning as in do_get: no invented fallback path, and no relative
     // location either — an empty oauth2.identifier would make redirect_login read
@@ -1988,7 +2064,8 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
     issue_authorization_code(req, resp, session, client_id, redirect_uri,
                              scope, state, access_type,
                              redirect_login, consent_page, redirect_err,
-                             /* consent */ true, max_age);
+                             /* consent */ true, max_age, /* silent */ false,
+                             code_challenge);
 }
 
 // ─── issue_authorization_code ───────────────────────────────────────────────
@@ -2005,12 +2082,16 @@ void AuthServer::issue_authorization_code(const HttpRequest& req, HttpResponse& 
                                           const std::string& redirect_error_uri,
                                           bool consent,
                                           const std::string& max_age,
-                                          bool silent)
+                                          bool silent,
+                                          const std::string& code_challenge)
 {
     const auto agent = get_user_agent(req, "AuthServer/2.0");
     const auto host  = get_real_ip(req);
 
-    auto sql = fmt::format("SELECT * FROM daemon.authorization_code({}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
+    // The challenge is the eleventh argument, and only when there is one: the
+    // ten-argument call stays valid on a database that predates PKCE, so a
+    // request without code_challenge works on either.
+    auto sql = fmt::format("SELECT * FROM daemon.authorization_code({}, {}, {}, {}, {}, {}, {}, {}, {}, {}{});",
                            pq_quote_literal(session),
                            pq_quote_literal(client_id),
                            pq_quote_literal(redirect_uri),
@@ -2020,7 +2101,8 @@ void AuthServer::issue_authorization_code(const HttpRequest& req, HttpResponse& 
                            pq_quote_literal(agent),
                            pq_quote_literal(host),
                            consent ? "true" : "false",
-                           max_age.empty() ? "null" : pq_quote_literal(max_age));
+                           max_age.empty() ? "null" : pq_quote_literal(max_age),
+                           code_challenge.empty() ? "" : ", " + pq_quote_literal(code_challenge));
 
     resp.set_deferred(true);
     auto conn = std::static_pointer_cast<HttpConnection>(req.connection_ctx);

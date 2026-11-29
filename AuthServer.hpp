@@ -161,6 +161,8 @@ private:
     /// turns out to be stale; @p redirect_consent a complete consent-page URL, used
     /// when the user has not yet granted this client access. When @p consent is
     /// true the user has just answered that screen and the consent is recorded.
+    /// A non-empty @p code_challenge (S256, already checked) is stored with the
+    /// code, and the code is then exchanged only with its code_verifier.
     void issue_authorization_code(const HttpRequest& req, HttpResponse& resp,
                                   const std::string& session,
                                   const std::string& client_id,
@@ -173,7 +175,8 @@ private:
                                   const std::string& redirect_error,
                                   bool consent,
                                   const std::string& max_age = {},
-                                  bool silent = false);
+                                  bool silent = false,
+                                  const std::string& code_challenge = {});
 
     /// Ask db-platform for a service token when ServiceToken says one is due, and
     /// report the outcome back to it. Called from heartbeat().

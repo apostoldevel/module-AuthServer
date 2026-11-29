@@ -36,7 +36,7 @@ Key characteristics:
 
 | Action | What C++ does | Database call |
 |--------|--------------|---------------|
-| `token` | Parses `client_id`/`client_secret` from body or `Authorization: Basic` header. For the `web` app sent without a secret: validates `redirect_uri` and `javascript_origins` against provider config and fills the secret in; never for `service`, whose callers send it. Calls DB with full payload as JSONB. | `daemon.token(client_id, client_secret, payload::jsonb, agent, host)` |
+| `token` | Parses `client_id`/`client_secret` from body or `Authorization: Basic` header. For the `web` app sent without a secret: validates `redirect_uri` and `javascript_origins` against provider config and fills the secret in; never for `service`, whose callers send it. Without a secret otherwise, only `authorization_code` and `refresh_token` of a client of this installation go on to the database, which accepts them from a public client only (see [Public clients and PKCE](#public-clients-and-pkce)); every other grant is `400 invalid_request`. Parameters are read from the **body** only: an empty body is `400 invalid_request`, whatever the query string holds. Calls DB with full payload as JSONB. | `daemon.token(client_id, client_secret, payload::jsonb, agent, host)` |
 | `consent` | The answer to the consent screen. Requires a request **body**, a `response_type` of `code`, a live session, and a double-submit token: the `__Host-CT` cookie must equal the `consent_token` field. Records the consent, then issues the code and redirects to `redirect_uri?code=&state=`. | `daemon.authorization_code(…, consent := true)` |
 | `identifier` | Same as GET identifier. | `daemon.identifier(token, value)` |
 | `revoke` | Closes the session a token belongs to — that session only. **With a body** it is RFC 7009 token revocation: `token` in the body (never the query string), an access, refresh or id token; `token_type_hint` is accepted and searched past (§2.1) — `daemon.session_revoke` (db-platform 1.2.32 or later) looks the token up among live access, refresh and id tokens; a token found closes its session and every token issued with it; no cookie is touched. `200` with an empty body whether the token was revoked or is unknown, expired, revoked already or an authorization code (§2.2) — an expired access token therefore leaves its session alive: to end it, send the refresh token; `400 invalid_request` for a token that contains a space (a `+` sent unencoded in a form body decodes to one — send it as `%2B`) or any other byte outside printable ASCII (a trailing line feed among them), or is longer than 8192 bytes; `503 temporarily_unavailable` on any failure, the token then to be taken as still valid (§2.2.1). **Without a body** it is the browser's sign-out: the pair is read from `__Secure-AT`/`__Secure-RT`, with a refresh token present the pair first goes through `daemon.refresh_token` — an expired access token cannot close its session, and the database, not this host's clock, decides whether it has expired, and every credential cookie is erased on the answer. The browser form requires `__Host-SID` (`SameSite=Lax`, so a cross-site POST arrives without it) and, where the browser sends it, `Sec-Fetch-Site: same-origin` or `none` (Lax still rides along from a sibling subdomain); otherwise `400` with the cookies left alone. No client authentication — holding a token of the session is the entitlement. The browser form answers `200` with an empty body when the session is closed or the token is not a live one (RFC 7009 §2.2), `503 temporarily_unavailable` when the database could not be asked. Either form answers `503` when the database has not answered within 10 s. | `daemon.session_revoke(token, hint)` (body form); `daemon.refresh_token(token, refresh)` (browser form with a refresh token), then `daemon.session_close(token)` (browser form) |
@@ -503,6 +503,27 @@ family of URL-parsing disagreements between the checker and the browser.
 5. **Token Exchange** ([RFC 8693](https://tools.ietf.org/html/rfc8693)) — used to obtain a new access token before the current one expires.
 6. **JWT Bearer** — used to authenticate using a JWT token issued by an external system (e.g., Google). Disabled by default; see [JWT Bearer Grant](#jwt-bearer-grant).
 
+### Public clients and PKCE
+
+A native application cannot keep a client secret: anything shipped inside it can be read out of it. Such a client
+is registered as **public** — a flag of its audience in the database (`oauth2.audience.public_client`, set by
+`kernel.SetAudiencePublicClient`; off for every client by default). A public client signs a user in with the
+authorization code flow and PKCE and sends **no** `client_secret`:
+
+1. `GET /oauth2/authorize?…&code_challenge=<S256 challenge>&code_challenge_method=S256`;
+2. `POST /oauth2/token` with `grant_type=authorization_code`, `client_id`, `code`, `redirect_uri` and `code_verifier`
+   in the body;
+3. `POST /oauth2/token` with `grant_type=refresh_token`, `client_id` and `refresh_token` in the body.
+
+A public client's code is exchanged only with PKCE; `password`, `client_credentials` and the JWT bearer grant are
+refused to it (`400 unauthorized_client`). A request without a secret from a client without the flag is
+`400 invalid_request`, as before. Any client may use PKCE; a code issued with a challenge is exchanged only with its
+verifier.
+
+`daemon.authorization_code` is called with the challenge as an eleventh argument only when the request carries one,
+so a module with PKCE answers requests without it on a database that predates PKCE as well. Update the database
+first all the same: a PKCE request, and a public client, need it.
+
 ## Authorization Grant Types
 
 ### Authorization Code
@@ -520,6 +541,8 @@ Authorization Code is one of the most commonly used grant types because it is we
 | access_type | `access_type` | **Recommended.** Specifies whether your application can refresh access tokens when the user is not present in the browser. Accepted values: `online` (default) and `offline`. |
 | state | `state` | **Recommended.** A set of random characters that will be returned by the server to the client (used to protect against replay attacks). |
 | prompt | `prompt` | **Optional.** Controls the screen shown to the user. Accepted values: `signin`, `secret` (password page), `consent`, `select_account`, `none`. Omitted: a signed-in user gets a code without seeing any screen; otherwise the identifier page. `secret` — the password-entry page (`oauth2.secret`); `consent` — the consent screen (`oauth2.consent`); `signin` and `select_account` — the identifier page even when a session already exists. |
+| code_challenge | `code_challenge` | **Optional; required for a public client.** PKCE ([RFC 7636](https://tools.ietf.org/html/rfc7636)): `BASE64URL(SHA256(code_verifier))` without padding, 43 characters. Carried through the sign-in and consent screens and stored with the code. |
+| code_challenge_method | S256 | **Required with `code_challenge`.** Only `S256` is accepted; `plain`, any other value, a method without a challenge or a challenge without a method is answered with `error=invalid_request` on `redirect_uri`. |
 
 **Example request:**
 ```http request
@@ -566,6 +589,7 @@ To exchange the authorization code for an access token, the **Client** must form
 | grant_type | authorization_code | **Required.** As defined in the OAuth 2.0 [specification](https://tools.ietf.org/html/rfc6749#section-4.1.3), this field must contain the value `authorization_code`. |
 | code | `code` | **Required.** The authorization code returned from the initial request. |
 | redirect_uri | `redirect_uri` | **Required.** The redirect URI (must match the `redirect_uri` from the initial request). |
+| code_verifier | `code_verifier` | **Required when the code was issued with `code_challenge`**, refused otherwise. 43–128 characters of `[A-Za-z0-9._~-]`. A wrong or missing verifier is `400 invalid_grant`. |
 
 * According to the OAuth 2.0 [specification](https://tools.ietf.org/html/rfc6749#section-2.3.1), the client authentication parameters (`client_id` and `client_secret`) may be passed either in the request body or in the HTTP `Authorization` header (HTTP Basic authentication):
 

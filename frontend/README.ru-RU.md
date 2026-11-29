@@ -114,7 +114,6 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Origin "https://$host";
     }
 
     # Заголовки безопасности
@@ -124,7 +123,7 @@ server {
 }
 ```
 
-> **Важно:** `proxy_set_header Origin "https://$host"` обязателен — бэкенд проверяет `Origin` по `javascript_origins` в конфиге OAuth2-провайдера.
+> **Важно:** в `location /oauth2/` строка `proxy_set_header Origin "https://$host"` обязательна — бэкенд проверяет `Origin` по `javascript_origins` в конфиге OAuth2-провайдера. В `location /api/` её не ставьте: там до бэкенда должен дойти собственный `Origin` браузера — бэкенд проверяет его на запросах, изменяющих данные.
 
 ### Шаг 3. Настройка бэкенда
 

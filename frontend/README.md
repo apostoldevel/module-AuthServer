@@ -114,7 +114,6 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Origin "https://$host";
     }
 
     # Security headers
@@ -124,7 +123,7 @@ server {
 }
 ```
 
-> **Important:** `proxy_set_header Origin "https://$host"` is required — the backend validates `Origin` against `javascript_origins` in the OAuth2 provider config.
+> **Important:** in `location /oauth2/`, `proxy_set_header Origin "https://$host"` is required — the backend validates `Origin` against `javascript_origins` in the OAuth2 provider config. Do not set it in `location /api/`: there the browser's own `Origin` has to reach the backend, which checks it on requests that change data.
 
 ### Step 3. Configure the backend
 

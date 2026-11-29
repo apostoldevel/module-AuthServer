@@ -77,6 +77,9 @@ function handleAllow() {
   if (props.params.scope) fields.scope = props.params.scope
   if (props.params.state) fields.state = props.params.state
   if (props.params.access_type) fields.access_type = props.params.access_type
+  if (props.params.max_age) fields.max_age = props.params.max_age
+  if (props.params.code_challenge) fields.code_challenge = props.params.code_challenge
+  if (props.params.code_challenge_method) fields.code_challenge_method = props.params.code_challenge_method
 
   // A real form POST, not a link. A GET would let any page that can make the
   // browser navigate record the consent — cookies travel with a navigation either

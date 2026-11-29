@@ -20,6 +20,18 @@ This application provides the user-facing authentication UI for any project buil
 | `/authorize` | AuthorizePage | OAuth2 consent screen (authorization code flow) |
 | `/error` | ErrorPage | User-friendly error display |
 
+### Authorization requests
+
+`/authorize` takes `client_id`, `redirect_uri` and `response_type` (all required), `scope`, `state`, `access_type`, `prompt`, `max_age`, `code_challenge` and `code_challenge_method`. The PKCE pair is carried unchanged through sign-in and consent: the screen does not interpret it, that takes a server with PKCE support. A visitor without a session may also arrive at `/login` with the same query: after sign-in the screen continues the request.
+
+The screen sends the browser to a `redirect_uri` of these shapes only (to receive a code the address must also be on the client's registered list on the server):
+
+| Shape | Example |
+|-------|---------|
+| `https:` | `https://app.example.com/callback` |
+| `http:` on the loopback interface | `http://127.0.0.1/callback` |
+| Private-use scheme with a period (RFC 8252 §7.1) | `com.example.app:/callback` |
+
 ### Technology stack
 
 | Library | Version |

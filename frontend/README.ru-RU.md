@@ -20,6 +20,18 @@ OAuth2-фронтенд для [AuthServer](../README.ru-RU.md) — переис
 | `/authorize` | AuthorizePage | Экран согласия OAuth2 (поток authorization code) |
 | `/error` | ErrorPage | Понятное отображение ошибок |
 
+### Запросы авторизации
+
+`/authorize` принимает `client_id`, `redirect_uri` и `response_type` (все обязательны), `scope`, `state`, `access_type`, `prompt`, `max_age`, `code_challenge` и `code_challenge_method`. Пара PKCE проходит через вход и согласие без изменений: экран её не разбирает, для этого нужен сервер с поддержкой PKCE. Посетитель без сессии может попасть и на `/login` с той же строкой запроса: после входа экран продолжает запрос.
+
+Экран отправляет браузер только на `redirect_uri` следующих форм (чтобы получить код, адрес должен также быть в списке клиента на сервере):
+
+| Форма | Пример |
+|-------|--------|
+| `https:` | `https://app.example.com/callback` |
+| `http:` на loopback-интерфейсе | `http://127.0.0.1/callback` |
+| Своя схема с точкой в имени (RFC 8252 §7.1) | `com.example.app:/callback` |
+
 ### Стек технологий
 
 | Библиотека | Версия |

@@ -62,6 +62,7 @@ import { reactive, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuth } from '@/composables/useAuth'
+import { parseAuthorizeParams } from '@/composables/useOAuth'
 import { useProviders } from '@/composables/useProviders'
 import ProviderButton from './ProviderButton.vue'
 
@@ -107,6 +108,10 @@ async function handleSubmit() {
     const returnTo = route.query.return as string
     if (returnTo) {
       router.push(returnTo + (route.query.client_id ? `?${new URLSearchParams(route.query as Record<string, string>)}` : ''))
+    } else if (parseAuthorizeParams(route.query as Record<string, string>)) {
+      // /oauth2/authorize sends a visitor who has no session here with the
+      // request in the query and no "return": continue it.
+      router.replace({ path: '/authorize', query: route.query })
     } else {
       // If no return URL, redirect to a safe default
       window.location.href = '/'

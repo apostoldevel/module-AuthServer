@@ -45,17 +45,49 @@ static std::string json_string(const nlohmann::json& j, const char* key)
     return it->dump();   // number, bool, etc. → their textual representation
 }
 
+// A NUL byte cannot be passed on as text: PostgreSQL text and jsonb have no
+// representation for it, and a statement carrying one fails in the database.
+static bool has_nul(std::string_view s)
+{
+    return s.find('\0') != std::string_view::npos;
+}
+
+// True when any string of @p j, a value or a member name at any depth, holds
+// a NUL byte.
+static bool json_has_nul(const nlohmann::json& j)
+{
+    if (j.is_string())
+        return has_nul(j.get_ref<const std::string&>());
+    if (j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it)
+            if (has_nul(it.key()) || json_has_nul(it.value()))
+                return true;
+        return false;
+    }
+    if (j.is_array()) {
+        for (const auto& item : j)
+            if (json_has_nul(item))
+                return true;
+    }
+    return false;
+}
+
 // Reads the request parameters of an OAuth 2.0 endpoint, which are strings
 // (RFC 6749 Appendix A). An absent or null parameter reads as its default; a
 // parameter of another type reads as its default too and is remembered in
 // `bad`, so the handler answers invalid_request instead of letting
 // json::value() throw — an exception out of a handler drops the connection
 // unanswered. A body that is not an object has no parameters.
+//
+// A NUL byte anywhere in the parameters, read or not, makes them unusable as
+// a whole: no OAuth 2.0 parameter may hold one (RFC 6749 Appendix A), and a
+// handler may pass the whole body on (do_token sends it as jsonb).
 struct StringParams
 {
-    explicit StringParams(const nlohmann::json& j) : json(j) {}
+    explicit StringParams(const nlohmann::json& j) : json(j), nul(json_has_nul(j)) {}
 
     const nlohmann::json& json;
+    const bool nul;
     std::string bad;
 
     std::string get(const char* key, const char* def = "")
@@ -74,20 +106,17 @@ struct StringParams
 
     std::string message() const
     {
-        return json.is_object() ? fmt::format("Parameter value {} must be a string.", bad)
-                                : std::string("The request parameters must be an object.");
+        if (!json.is_object())
+            return "The request parameters must be an object.";
+        if (nul)
+            return "The request parameters must not contain a NUL byte.";
+        return fmt::format("Parameter value {} must be a string.", bad);
     }
 
-    /// True when the body was usable: an object whose parameters read so far
-    /// are strings.
-    bool ok() const { return json.is_object() && bad.empty(); }
+    /// True when the body was usable: an object without a NUL byte whose
+    /// parameters read so far are strings.
+    bool ok() const { return json.is_object() && !nul && bad.empty(); }
 };
-
-// A client identifier or secret with a NUL byte cannot be passed on as text.
-static bool has_nul(std::string_view s)
-{
-    return s.find('\0') != std::string_view::npos;
-}
 
 // Identifies this module in db.session.agent and the event log.
 static constexpr const char* kUserAgent = "AuthServer/2.0";
@@ -95,6 +124,15 @@ static constexpr const char* kUserAgent = "AuthServer/2.0";
 // Recorded as db.session.host for the service session. Loopback: the grant is
 // issued by this process against its own database, not on behalf of a client.
 static constexpr const char* kServiceHost = "127.0.0.1";
+
+// The tail of a LogGate line written on pass(): the count of lines held back
+// since the previous one, or nothing when none was — the first line after a
+// quiet interval has nothing to report.
+static std::string held_back_note(std::uint64_t held_back)
+{
+    return held_back == 0 ? std::string()
+                          : fmt::format("; {} more since the previous notice", held_back);
+}
 
 static constexpr auto kHeartbeatInterval = std::chrono::minutes(30);
 static constexpr auto kRetryInterval     = std::chrono::seconds(5);
@@ -564,6 +602,16 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
     const std::string redirect_consent    = site ? site->oauth2.consent    : "";
     const std::string redirect_callback   = site ? site->oauth2.callback   : "";
     const std::string redirect_err        = site ? site->oauth2.error      : "";
+
+    // As StringParams does for a body: a NUL byte in any query parameter is
+    // refused before the parameters are read (see has_nul).
+    for (const auto& [name, value] : req.params) {
+        if (has_nul(name) || has_nul(value)) {
+            redirect_error(resp, redirect_err, 400, "invalid_request",
+                           "The request parameters must not contain a NUL byte.");
+            return;
+        }
+    }
 
     static const std::vector<std::string> kResponseTypes{"code", "token"};
     static const std::vector<std::string> kAccessTypes{"online", "offline"};
@@ -1060,8 +1108,7 @@ void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
             std::uint64_t held_back = 0;
             if (jwt_bearer_off_log_.pass(LogGate::clock::now(), held_back))
                 log_.notice("[AuthServer] jwt-bearer refused: grant disabled "
-                            "(host {}; {} more since the previous notice)",
-                            get_real_ip(req), held_back);
+                            "(host {}{})", get_real_ip(req), held_back_note(held_back));
             reply_oauth2_error(resp, HttpStatus::bad_request,
                                "unsupported_grant_type",
                                "The JWT bearer grant is not enabled.");
@@ -1122,8 +1169,8 @@ void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
             std::uint64_t held_back = 0;
             if (jwt_bearer_unlisted_log_.pass(LogGate::clock::now(), held_back))
                 log_.notice("[AuthServer] jwt-bearer refused: client \"{}\" not in "
-                            "jwt_bearer_clients (host {}; {} more since the previous notice)",
-                            app->client_id, get_real_ip(req), held_back);
+                            "jwt_bearer_clients (host {}{})",
+                            app->client_id, get_real_ip(req), held_back_note(held_back));
             reply_oauth2_error(resp, HttpStatus::bad_request,
                                "unauthorized_client",
                                "The client is not authorized to use the JWT bearer grant.");

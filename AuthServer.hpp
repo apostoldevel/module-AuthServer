@@ -38,6 +38,9 @@ class Application;
 //   GET  /oauth2/callback   — redirect to callback URL
 //   GET  /oauth2/identifier — GET form of identifier lookup
 //   POST /oauth2/token      — token endpoint (all grant types)
+//   POST /oauth2/challenge  — authorization challenge: a first-party client signs
+//                             a user in by a one-time code sent by SMS and gets
+//                             an authorization code for /oauth2/token
 //   POST /oauth2/identifier — identifier lookup
 //   POST /oauth2/revoke     — RFC 7009 token revocation (access, refresh or id
 //                             token, its session closed with it), or the
@@ -73,6 +76,11 @@ private:
 
     // ── Endpoints ────────────────────────────────────────────────────────────
     void do_token(const HttpRequest& req, HttpResponse& resp);
+
+    /// POST /oauth2/challenge — the authorization challenge endpoint of OAuth 2.0
+    /// for first-party applications. Body only, no client secret; the database
+    /// (daemon.authorization_challenge) decides every answer, this relays it.
+    void do_challenge(const HttpRequest& req, HttpResponse& resp);
     void do_identifier(const HttpRequest& req, HttpResponse& resp);
 
     /// GET /oauth2/providers — the external sign-in providers the login screen offers.

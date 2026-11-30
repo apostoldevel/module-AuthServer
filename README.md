@@ -334,6 +334,10 @@ For obtaining an access token:
 ```http request
 POST /oauth2/token
 ```
+For signing in by a one-time code from a first-party application (see [Sign-in by a one-time code](#sign-in-by-a-one-time-code)):
+```http request
+POST /oauth2/challenge
+```
 
 ### Single sign-on and consent
 
@@ -523,6 +527,31 @@ verifier.
 `daemon.authorization_code` is called with the challenge as an eleventh argument only when the request carries one,
 so a module with PKCE answers requests without it on a database that predates PKCE as well. Update the database
 first all the same: a PKCE request, and a public client, need it.
+
+### Sign-in by a one-time code
+
+An application with its own sign-in screen (a first-party client) signs a user in by a code sent by SMS, without a
+browser, a password or a client secret — the authorization challenge endpoint of
+[OAuth 2.0 for First-Party Applications](https://datatracker.ietf.org/doc/draft-ietf-oauth-first-party-apps/).
+A client may use it only when its audience carries the flag `oauth2.audience.authorization_challenge` (set by
+`kernel.SetAudienceAuthorizationChallenge`; off for every client by default), and the client must be one this
+installation issues (the `default` provider of its OAuth 2.0 configuration). Parameters go in the body only, as on
+`/oauth2/token`; no client secret is asked for.
+
+1. `POST /oauth2/challenge` with `client_id`, `response_type=code`, `scope`, `code_challenge`,
+   `code_challenge_method=S256` (both required), `login_hint` (the phone number) and an optional `hashcode`.
+   The answer is the same whatever the number: `403` with `error=insufficient_authorization`, `auth_session` and
+   `expires_in`. A code is sent only to a verified phone number of a user.
+2. `POST /oauth2/challenge` with `client_id`, `auth_session` and `otp` (the code from the SMS). The right code:
+   `200` with `authorization_code`. A wrong one: `403 insufficient_authorization`; an expired or spent
+   `auth_session`, or one out of attempts: `400 invalid_session`.
+3. `POST /oauth2/token` with `grant_type=authorization_code`, `client_id`, `code` and `code_verifier` — no
+   `redirect_uri`, no secret. The answer is the usual one: `access_token`, `refresh_token`, `expires_in`.
+
+Code requests are limited per phone number and per client address; over the limit the answer is
+`429 slow_down` with `Retry-After`. Every answer carries `Cache-Control: no-store`. The module relays the status and
+the body that `daemon.authorization_challenge` returns; the statement is not written to the log. Update the database
+first: on a database without the function the endpoint answers `500 server_error`.
 
 ## Authorization Grant Types
 

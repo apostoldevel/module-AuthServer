@@ -13,6 +13,7 @@
 #include "apostol/db_platform.hpp"
 #include "apostol/pg_utils.hpp"
 
+#include <cmath>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
@@ -1117,6 +1118,8 @@ void AuthServer::do_post(const HttpRequest& req, HttpResponse& resp)
 
     if (action == "token") {
         do_token(req, resp);
+    } else if (action == "challenge") {
+        do_challenge(req, resp);
     } else if (action == "identifier") {
         do_identifier(req, resp);
     } else if (action == "consent") {
@@ -1447,6 +1450,182 @@ void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
             HttpResponse r;
             reply_oauth2_error(r, HttpStatus::internal_server_error,
                                "server_error", error);
+            conn->send_response(r);
+        },
+        /*quiet=*/true);
+}
+
+// ─── do_challenge ───────────────────────────────────────────────────────────
+//
+// The authorization challenge endpoint of OAuth 2.0 for first-party
+// applications: an application with its own sign-in screen asks for a one-time
+// code sent by SMS (step 1: login_hint and a PKCE S256 code_challenge) and
+// trades it for an authorization code (step 2: auth_session and otp), which it
+// then exchanges at /oauth2/token with its code_verifier.
+//
+// Which client may do this, the limits on sending codes, the codes themselves
+// and every answer are the database's: daemon.authorization_challenge holds the
+// per-client flag and decides. This handler only keeps the request out of the
+// URL, refuses a client this installation does not issue, and relays the
+// answer — status, body and Retry-After — as the database wrote it. No client
+// secret is asked for or sent: the clients this serves cannot keep one.
+//
+// The answer is {"code": <status>, "body": {...}[, "retry_after": <seconds>]};
+// a request the database could not complete comes in the error envelope of
+// daemon.token instead and is answered the same way. Nothing here is cached:
+// the bodies carry auth_session and authorization_code.
+
+// An error answer of this endpoint. No WWW-Authenticate: nothing here is a
+// bearer token, and a client authentication failure is invalid_client.
+static void reply_challenge_error(HttpResponse& resp, HttpStatus status,
+                                  std::string_view error,
+                                  std::string_view description)
+{
+    resp.set_status(status)
+        .set_body(fmt::format(R"({{"error":"{}","error_description":"{}"}})",
+                              json_escape(error), json_escape(description)),
+                  "application/json");
+}
+
+// What the caller is told when the database could not answer. The detail —
+// a missing function, an error of the statement — is in the pool's log, not
+// in an answer to an unauthenticated caller.
+static constexpr std::string_view kChallengeFailed =
+    "The authorization server could not complete the request.";
+
+void AuthServer::do_challenge(const HttpRequest& req, HttpResponse& resp)
+{
+    // Every answer, refusals included: a refusal still carries auth_session.
+    resp.set_header("Cache-Control", "no-store");
+
+    // Parameters in the entity body only, as on /oauth2/token: the phone
+    // number, the code and auth_session do not belong in a URL.
+    if (req.body.empty()) {
+        reply_challenge_error(resp, HttpStatus::bad_request,
+                              "invalid_request",
+                              "The request parameters must be sent in the body.");
+        return;
+    }
+
+    auto json = content_to_json(req);
+
+    StringParams params(json);
+    const auto client_id = params.get("client_id");
+    // Read for their type only: each must be a string when present. Their
+    // values are the database's to check.
+    for (const char* key : {"response_type", "scope", "code_challenge",
+                            "code_challenge_method", "login_hint", "hashcode",
+                            "auth_session", "otp"})
+        params.get(key);
+
+    if (!params.ok()) {
+        reply_challenge_error(resp, HttpStatus::bad_request,
+                              "invalid_request", params.message());
+        return;
+    }
+
+    if (client_id.empty()) {
+        reply_challenge_error(resp, HttpStatus::bad_request,
+                              "invalid_request", "Missing parameter: client_id");
+        return;
+    }
+
+    // Only a client this installation issues; whether it may use the endpoint
+    // is then the database's flag. The same answer the database gives for a
+    // client it does not know.
+    if (providers_.find_default_by_client_id(client_id) == nullptr) {
+        reply_invalid_client(resp, false, "The OAuth 2.0 client was not found.");
+        return;
+    }
+
+    // Not asked for, and not passed on: a client library that always sends
+    // its secret does not get it written into the statement.
+    json.erase("client_secret");
+
+    const auto agent = get_user_agent(req, "AuthServer/2.0");
+    const auto host  = get_real_ip(req);
+
+    auto sql = fmt::format("SELECT daemon.authorization_challenge({}, {}::jsonb, {}, {});",
+                           pq_quote_literal(client_id),
+                           // Invalid UTF-8 from a url-decoded form would make
+                           // dump() throw: replaced instead.
+                           pq_quote_literal(json.dump(-1, ' ', false,
+                               nlohmann::json::error_handler_t::replace)),
+                           pq_quote_literal(agent),
+                           pq_quote_literal(host));
+
+    resp.set_deferred(true);
+    auto conn = std::static_pointer_cast<HttpConnection>(req.connection_ctx);
+
+    // quiet: the statement carries the phone number, the one-time code and
+    // auth_session.
+    pool_.execute(std::move(sql),
+        // on_result
+        [conn](std::vector<PgResult> results) {
+            HttpResponse r;
+            r.set_header("Cache-Control", "no-store");
+
+            if (results.empty() || !results[0].ok()) {
+                reply_challenge_error(r, HttpStatus::internal_server_error,
+                                      "server_error", kChallengeFailed);
+                conn->send_response(r);
+                return;
+            }
+
+            try {
+                auto result_json = nlohmann::json::parse(results[0].value(0, 0));
+
+                if (result_json.contains("error")) {
+                    auto& err_obj = result_json["error"];
+                    int code = err_obj.value("code", 400);
+                    auto error = err_obj.value("error", "invalid_request");
+                    auto message = err_obj.value("message", "Invalid request.");
+
+                    if (code < 0) code = 400;
+
+                    reply_challenge_error(r, error_code_to_status(code), error, message);
+                    conn->send_response(r);
+                    return;
+                }
+
+                const auto code   = result_json.value("code", 0);
+                const auto status = status_from_code(code);
+                const auto body   = result_json.find("body");
+
+                if (!status || body == result_json.end() || !body->is_object()) {
+                    reply_challenge_error(r, HttpStatus::internal_server_error,
+                                          "server_error", kChallengeFailed);
+                    conn->send_response(r);
+                    return;
+                }
+
+                // Seconds, a non-negative integer (RFC 9110 §10.2.3), and only
+                // where it means something: on 429.
+                if (const auto retry = result_json.find("retry_after");
+                    *status == HttpStatus::too_many_requests &&
+                    retry != result_json.end() && retry->is_number()) {
+                    const auto seconds = std::ceil(retry->get<double>());
+                    if (seconds >= 0 && seconds <= 86400)
+                        r.set_header("Retry-After",
+                                     std::to_string(static_cast<long>(seconds)));
+                }
+
+                r.set_status(*status)
+                 .set_body(body->dump(), "application/json");
+
+            } catch (const std::exception&) {
+                reply_challenge_error(r, HttpStatus::internal_server_error,
+                                      "server_error", kChallengeFailed);
+            }
+
+            conn->send_response(r);
+        },
+        // on_exception
+        [conn](std::string_view) {
+            HttpResponse r;
+            r.set_header("Cache-Control", "no-store");
+            reply_challenge_error(r, HttpStatus::internal_server_error,
+                                  "server_error", kChallengeFailed);
             conn->send_response(r);
         },
         /*quiet=*/true);

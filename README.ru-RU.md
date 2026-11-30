@@ -334,6 +334,10 @@ POST /oauth2/consent
 ```http request
 POST /oauth2/token
 ```
+Для входа приложения первой стороны по одноразовому коду (см. [Вход по одноразовому коду](#вход-по-одноразовому-коду)):
+```http request
+POST /oauth2/challenge
+```
 
 ### Сквозной вход и согласие
 
@@ -518,6 +522,30 @@ PKCE и **не** передаёт `client_secret`:
 `daemon.authorization_code` вызывается с `code_challenge` одиннадцатым аргументом только тогда, когда он есть в
 запросе: модуль с PKCE отвечает на запросы без него и на базе, где PKCE ещё нет. Базу всё равно обновляйте первой:
 запросу с PKCE и публичному клиенту она нужна.
+
+### Вход по одноразовому коду
+
+Приложение со своим экраном входа (клиент первой стороны) входит по коду из SMS — без браузера, пароля и секрета
+клиента: конечная точка проверки авторизации из
+[OAuth 2.0 for First-Party Applications](https://datatracker.ietf.org/doc/draft-ietf-oauth-first-party-apps/).
+Клиенту она доступна, только если у его аудитории стоит признак `oauth2.audience.authorization_challenge` (ставится
+`kernel.SetAudienceAuthorizationChallenge`; по умолчанию выключен у всех), и клиент должен быть клиентом этой
+установки (провайдер `default` её конфигурации OAuth 2.0). Параметры — только в теле, как у `/oauth2/token`; секрет
+клиента не запрашивается.
+
+1. `POST /oauth2/challenge` с `client_id`, `response_type=code`, `scope`, `code_challenge`,
+   `code_challenge_method=S256` (оба обязательны), `login_hint` (номер телефона) и необязательным `hashcode`.
+   Ответ один и тот же при любом номере: `403` с `error=insufficient_authorization`, `auth_session` и `expires_in`.
+   Код уходит только на подтверждённый номер пользователя.
+2. `POST /oauth2/challenge` с `client_id`, `auth_session` и `otp` (код из SMS). Верный код — `200` с
+   `authorization_code`. Неверный — `403 insufficient_authorization`; истёкший или использованный `auth_session`,
+   либо исчерпанные попытки — `400 invalid_session`.
+3. `POST /oauth2/token` с `grant_type=authorization_code`, `client_id`, `code` и `code_verifier` — без
+   `redirect_uri` и без секрета. Ответ обычный: `access_token`, `refresh_token`, `expires_in`.
+
+Запросы кода ограничены на номер и на адрес клиента; сверх предела — `429 slow_down` с `Retry-After`. Каждый ответ
+несёт `Cache-Control: no-store`. Модуль передаёт статус и тело, которые вернула `daemon.authorization_challenge`;
+запрос в журнал не пишется. Базу обновляйте первой: на базе без функции точка отвечает `500 server_error`.
 
 ## Типы разрешения на авторизацию
 

@@ -55,6 +55,8 @@ Key characteristics:
 4. It calls `daemon.token(client_id, client_secret, payload, agent, host)` asynchronously. The database handles all grant type logic: token generation, session creation, refresh tokens, token exchange, and external JWT validation.
 5. On success: C++ sets three `HttpOnly` cookies (`__Secure-AT`, `__Secure-RT` with 60-day TTL and `SameSite=None; Secure`; `SID` session cookie) and returns the JSON token response to the client.
 
+Successful and error responses from `POST /oauth2/token` carry `Cache-Control: no-store` and `Pragma: no-cache`.
+
 **JWT handling in C++:**
 
 The module uses the `jwt-cpp` library directly for all cryptographic operations:
@@ -538,15 +540,36 @@ A client may use it only when its audience carries the flag `oauth2.audience.aut
 installation issues (the `default` provider of its OAuth 2.0 configuration). Parameters go in the body only, as on
 `/oauth2/token`; no client secret is asked for.
 
+Use a dedicated native application entry in the `default` provider and set
+`oauth2.audience.public_client` to `true` with `kernel.SetAudiencePublicClient` to exchange the
+authorization code without a secret. The `web` entry uses browser origin validation.
+
+Registration by SMS is off by default. To enable it, use `kernel.SetAudienceChallengeRegistration` on an
+audience with `authorization_challenge` enabled. The database configuration must provide the internal
+hooks `kernel.ChallengeRegistrationDocuments() RETURNS json` and
+`kernel.ChallengeRegistration(pPhone text, pName jsonb, pEmail text, pConsents text[], pHost inet, pAgent text) RETURNS uuid`.
+
 1. `POST /oauth2/challenge` with `client_id`, `response_type=code`, `scope`, `code_challenge`,
    `code_challenge_method=S256` (both required), `login_hint` (the phone number) and an optional `hashcode`.
    The answer is the same whatever the number: `403` with `error=insufficient_authorization`, `auth_session` and
-   `expires_in`. A code is sent only to a verified phone number of a user.
+   `expires_in`. A code can be sent to a verified user phone number or, when registration is enabled,
+   to an unrecognized number, subject to the site's registration SMS limit.
 2. `POST /oauth2/challenge` with `client_id`, `auth_session` and `otp` (the code from the SMS). The right code:
-   `200` with `authorization_code`. A wrong one: `403 insufficient_authorization`; an expired or spent
-   `auth_session`, or one out of attempts: `400 invalid_session`.
-3. `POST /oauth2/token` with `grant_type=authorization_code`, `client_id`, `code` and `code_verifier` — no
-   `redirect_uri`, no secret. The answer is the usual one: `access_token`, `refresh_token`, `expires_in`.
+   `200` with `authorization_code` for an existing account. When registration is enabled and an account
+   must be created, the verified session stays open and the response is `403 insufficient_authorization`
+   with `registration_required: true`, the same `auth_session`, `expires_in` and
+   `documents: [{code, type, name, text, required}]`. A wrong code returns `403 insufficient_authorization`.
+   An expired or spent session, or one out of attempts, returns `400 invalid_session`.
+3. If registration is required, `POST /oauth2/challenge` as JSON with `client_id`, the same `auth_session`
+   and `registration: {name: {first, last}, email?, consents: [<code>, …]}`. Omit `otp`.
+   Use the codes from `documents` for the documents the user accepts. A missing required code or a code
+   outside the current list returns `403 insufficient_authorization` with `registration_required: true`,
+   the same session and a fresh `documents` list, without counting an attempt. An unverified, spent or
+   expired session returns `400 invalid_session`. Success returns `200` with `authorization_code`.
+
+Exchange the `authorization_code` from step 2 or 3 at `POST /oauth2/token` with
+`grant_type=authorization_code`, `client_id`, `code` and `code_verifier`. Omit `redirect_uri` and the
+client secret. The response includes `access_token`, `refresh_token` and `expires_in`.
 
 Code requests are limited per phone number and per client address; over the limit the answer is
 `429 slow_down` with `Retry-After`. Every answer carries `Cache-Control: no-store`. The module relays the status and

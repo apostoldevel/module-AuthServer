@@ -55,6 +55,8 @@
 4. Выполняет асинхронный вызов `daemon.token(client_id, client_secret, payload, agent, host)`. База данных берёт на себя всю логику grant-типов: генерацию токенов, создание сессий, refresh-токены, обмен токенами и валидацию внешних JWT.
 5. В случае успеха: C++ устанавливает три cookie (`__Secure-AT`, `__Secure-RT` с TTL 60 дней и `SameSite=None; Secure`; сессионный cookie `SID`) и возвращает клиенту JSON-ответ с токеном.
 
+Успешные ответы и ответы с ошибкой от `POST /oauth2/token` содержат `Cache-Control: no-store` и `Pragma: no-cache`.
+
 **Работа с JWT в C++:**
 
 Модуль использует библиотеку `jwt-cpp` для всех криптографических операций:
@@ -533,15 +535,37 @@ PKCE и **не** передаёт `client_secret`:
 установки (провайдер `default` её конфигурации OAuth 2.0). Параметры — только в теле, как у `/oauth2/token`; секрет
 клиента не запрашивается.
 
+Для обмена кода авторизации без секрета заведите отдельное приложение в провайдере `default` и
+установите `oauth2.audience.public_client` в `true` с помощью `kernel.SetAudiencePublicClient`.
+Для приложения `web` действует проверка источника запроса браузера.
+
+Регистрация по SMS выключена по умолчанию. Чтобы включить её, вызовите
+`kernel.SetAudienceChallengeRegistration` для аудитории с включённым `authorization_challenge`.
+Конфигурация базы должна предоставлять внутренние функции `kernel.ChallengeRegistrationDocuments() RETURNS json` и
+`kernel.ChallengeRegistration(pPhone text, pName jsonb, pEmail text, pConsents text[], pHost inet, pAgent text) RETURNS uuid`.
+
 1. `POST /oauth2/challenge` с `client_id`, `response_type=code`, `scope`, `code_challenge`,
    `code_challenge_method=S256` (оба обязательны), `login_hint` (номер телефона) и необязательным `hashcode`.
    Ответ один и тот же при любом номере: `403` с `error=insufficient_authorization`, `auth_session` и `expires_in`.
-   Код уходит только на подтверждённый номер пользователя.
-2. `POST /oauth2/challenge` с `client_id`, `auth_session` и `otp` (код из SMS). Верный код — `200` с
-   `authorization_code`. Неверный — `403 insufficient_authorization`; истёкший или использованный `auth_session`,
-   либо исчерпанные попытки — `400 invalid_session`.
-3. `POST /oauth2/token` с `grant_type=authorization_code`, `client_id`, `code` и `code_verifier` — без
-   `redirect_uri` и без секрета. Ответ обычный: `access_token`, `refresh_token`, `expires_in`.
+   Код может уйти на подтверждённый номер пользователя, а при включённой регистрации и на незнакомый номер
+   в пределах лимита SMS на регистрацию для установки.
+2. `POST /oauth2/challenge` с `client_id`, `auth_session` и `otp` (код из SMS). Для существующей учётной
+   записи верный код даёт `200` с `authorization_code`. Если регистрация включена и нужно создать учётную
+   запись, подтверждённая сессия остаётся открытой, а ответ содержит `403 insufficient_authorization`,
+   `registration_required: true`, тот же `auth_session`, `expires_in` и
+   `documents: [{code, type, name, text, required}]`. Неверный код даёт `403 insufficient_authorization`.
+   Для истёкшей или использованной сессии либо при исчерпанных попытках сервер возвращает `400 invalid_session`.
+3. Если нужна регистрация, отправьте JSON на `POST /oauth2/challenge` с `client_id`, тем же `auth_session`
+   и `registration: {name: {first, last}, email?, consents: [<code>, …]}`. Поле `otp` опустите.
+   Укажите в `consents` коды из `documents` для документов, которые принял пользователь. Если обязательного
+   кода нет или передан код вне актуального списка, сервер возвращает `403 insufficient_authorization` с
+   `registration_required: true`, той же сессией и новым списком `documents`. Попытка не засчитывается.
+   Неподтверждённая, использованная или истёкшая сессия даёт `400 invalid_session`. При успехе сервер
+   возвращает `200` с `authorization_code`.
+
+Обменяйте `authorization_code` из шага 2 или 3 на `POST /oauth2/token` с `grant_type=authorization_code`,
+`client_id`, `code` и `code_verifier`. Опустите `redirect_uri` и секрет клиента. Ответ содержит
+`access_token`, `refresh_token` и `expires_in`.
 
 Запросы кода ограничены на номер и на адрес клиента; сверх предела — `429 slow_down` с `Retry-After`. Каждый ответ
 несёт `Cache-Control: no-store`. Модуль передаёт статус и тело, которые вернула `daemon.authorization_challenge`;

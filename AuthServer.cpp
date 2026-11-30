@@ -1136,6 +1136,9 @@ void AuthServer::do_post(const HttpRequest& req, HttpResponse& resp)
 
 void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
 {
+    resp.set_header("Cache-Control", "no-store")
+        .set_header("Pragma", "no-cache");
+
     // Parameters in the entity body only (RFC 6749 §3.2), for every grant:
     // content_to_json falls back to the query string when the body is empty,
     // and neither a client secret, a password nor a code_verifier belongs in a
@@ -1392,6 +1395,8 @@ void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
         // on_result
         [conn, hostname, is_service](std::vector<PgResult> results) {
             HttpResponse r;
+            r.set_header("Cache-Control", "no-store")
+             .set_header("Pragma", "no-cache");
 
             if (results.empty() || !results[0].ok()) {
                 auto msg = results.empty() ? "no results"
@@ -1448,6 +1453,8 @@ void AuthServer::do_token(const HttpRequest& req, HttpResponse& resp)
         // on_exception
         [conn](std::string_view error) {
             HttpResponse r;
+            r.set_header("Cache-Control", "no-store")
+             .set_header("Pragma", "no-cache");
             reply_oauth2_error(r, HttpStatus::internal_server_error,
                                "server_error", error);
             conn->send_response(r);

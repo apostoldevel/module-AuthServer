@@ -548,6 +548,8 @@ Registration by SMS is off by default. To enable it, use `kernel.SetAudienceChal
 audience with `authorization_challenge` enabled. The database configuration must provide the internal
 hooks `kernel.ChallengeRegistrationDocuments() RETURNS json` and
 `kernel.ChallengeRegistration(pPhone text, pName jsonb, pEmail text, pConsents text[], pHost inet, pAgent text) RETURNS uuid`.
+The registration hook must create a new account with the supplied canonical phone number, record the supplied
+consents in the same transaction, and return the UUID of the new account.
 
 1. `POST /oauth2/challenge` with `client_id`, `response_type=code`, `scope`, `code_challenge`,
    `code_challenge_method=S256` (both required), `login_hint` (the phone number) and an optional `hashcode`.
@@ -564,8 +566,12 @@ hooks `kernel.ChallengeRegistrationDocuments() RETURNS json` and
    and `registration: {name: {first, last}, email?, consents: [<code>, …]}`. Omit `otp`.
    Use the codes from `documents` for the documents the user accepts. A missing required code or a code
    outside the current list returns `403 insufficient_authorization` with `registration_required: true`,
-   the same session and a fresh `documents` list, without counting an attempt. An unverified, spent or
-   expired session returns `400 invalid_session`. Success returns `200` with `authorization_code`.
+   the same session and a fresh `documents` list, without counting an attempt. With a valid session and current
+   consents, a number already linked to any account returns `403 access_denied` regardless of the linked
+   number's verification status. This includes numbers linked after OTP verification and numbers stored in a
+   legacy format. Clients use the fresh `documents` list to request updated consents and handle `access_denied`
+   as a registration refusal. An unverified, spent or expired session returns `400 invalid_session`.
+   Success returns `200` with `authorization_code`.
 
 Exchange the `authorization_code` from step 2 or 3 at `POST /oauth2/token` with
 `grant_type=authorization_code`, `client_id`, `code` and `code_verifier`. Omit `redirect_uri` and the

@@ -543,6 +543,8 @@ PKCE и **не** передаёт `client_secret`:
 `kernel.SetAudienceChallengeRegistration` для аудитории с включённым `authorization_challenge`.
 Конфигурация базы должна предоставлять внутренние функции `kernel.ChallengeRegistrationDocuments() RETURNS json` и
 `kernel.ChallengeRegistration(pPhone text, pName jsonb, pEmail text, pConsents text[], pHost inet, pAgent text) RETURNS uuid`.
+Функция регистрации должна создать новую учётную запись с переданным номером в каноническом формате,
+записать переданные согласия в той же транзакции и вернуть UUID новой учётной записи.
 
 1. `POST /oauth2/challenge` с `client_id`, `response_type=code`, `scope`, `code_challenge`,
    `code_challenge_method=S256` (оба обязательны), `login_hint` (номер телефона) и необязательным `hashcode`.
@@ -560,6 +562,10 @@ PKCE и **не** передаёт `client_secret`:
    Укажите в `consents` коды из `documents` для документов, которые принял пользователь. Если обязательного
    кода нет или передан код вне актуального списка, сервер возвращает `403 insufficient_authorization` с
    `registration_required: true`, той же сессией и новым списком `documents`. Попытка не засчитывается.
+   При действительной сессии и актуальных согласиях сервер возвращает `403 access_denied`, если номер уже
+   привязан к любой учётной записи, независимо от того, подтверждён ли привязанный номер. Это относится и к
+   номерам, привязанным после проверки OTP или сохранённым в старом формате. Клиент использует новый список
+   `documents`, чтобы запросить актуальные согласия, а `access_denied` обрабатывает как отказ в регистрации.
    Неподтверждённая, использованная или истёкшая сессия даёт `400 invalid_session`. При успехе сервер
    возвращает `200` с `authorization_code`.
 

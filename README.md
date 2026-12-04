@@ -563,7 +563,9 @@ consents in the same transaction, and return the UUID of the new account.
    `documents: [{code, type, name, text, required}]`. A wrong code returns `403 insufficient_authorization`.
    An expired or spent session, or one out of attempts, returns `400 invalid_session`.
 3. If registration is required, `POST /oauth2/challenge` as JSON with `client_id`, the same `auth_session`
-   and `registration: {name: {first, last}, email?, consents: [<code>, …]}`. Omit `otp`.
+   and `registration: {name, email?, consents: [<code>, …]}`. Omit `otp`. `name` is a string of 1 to 100
+   characters after trimming, or an object `{first, last?}` with a non-empty `first`; anything else returns
+   `400 invalid_request` (`Invalid parameter: registration`). The configuration hook receives the name as sent.
    Use the codes from `documents` for the documents the user accepts. A missing required code or a code
    outside the current list returns `403 insufficient_authorization` with `registration_required: true`,
    the same session and a fresh `documents` list, without counting an attempt. With a valid session and current
@@ -571,6 +573,12 @@ consents in the same transaction, and return the UUID of the new account.
    number's verification status. This includes numbers linked after OTP verification and numbers stored in a
    legacy format. Clients use the fresh `documents` list to request updated consents and handle `access_denied`
    as a registration refusal. An unverified, spent or expired session returns `400 invalid_session`.
+   A 4xx refusal of the configuration's registration hook (for example an e-mail address that belongs to
+   another account) returns `400` with `{"error": "invalid_request", "error_code": "<ERR-GGG-CCC>",
+   "error_description": "<text>"}`: the work of the hook is undone, the verified session stays open, and the step
+   can be repeated with other data and the same `auth_session`, without another SMS. Each such refusal counts
+   as an attempt of the session, like a wrong code: when the attempts are used up, the session returns
+   `400 invalid_session` and a new code is requested.
    Success returns `200` with `authorization_code`.
 
 Exchange the `authorization_code` from step 2 or 3 at `POST /oauth2/token` with

@@ -1649,9 +1649,10 @@ void AuthServer::do_challenge(const HttpRequest& req, HttpResponse& resp)
 // The browser form needs one more thing. __Secure-AT is SameSite=None, so a page
 // on any site can make a signed-in browser POST here with its cookies attached,
 // and a sign-out anyone can trigger is a way to end someone else's session.
-// Origin cannot be relied on to tell such a request apart: the ecosystem's nginx
-// recipe overwrites it on the sign-in host (see do_consent), so there every
-// request reads as ours. Two things can, and both are required:
+// Origin cannot be relied on to tell such a request apart: a proxy in front of
+// the sign-in host may overwrite it, and one that passes it through still gives a
+// request with none, or with one that is not a URL (the opaque "null"), the host's
+// own (see do_consent), so a forged request can read as ours. Two things can, and both are required:
 //
 //   - __Host-SID. It is SameSite=Lax, and a browser does not attach a Lax cookie
 //     to a cross-site POST, so its presence says the request came from this site.
@@ -2164,15 +2165,23 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
     // POST as well. Something has to separate the user's own click on the consent
     // screen from someone else's page recording a consent in their name.
     //
-    // That something is NOT the Origin header, however natural it looks here. The
-    // deployment recipe every project in this ecosystem uses rewrites it:
+    // That something is NOT the Origin header, however natural it looks here. A
+    // reverse proxy in front of the sign-in host decides what reaches this function,
+    // and the two ways of configuring it both leave Origin blind:
     //
-    //     location ^~ /oauth2/ { proxy_set_header Origin "https://$host"; }
+    //     proxy_set_header Origin "https://$host";    # overwritten on every request
+    //     proxy_set_header Origin $origin_or_host;    # kept when it is a URL
     //
-    // and it cannot simply be dropped — handing the web client its client_secret in
-    // do_token is built on that substitution. So by the time a request reaches this
-    // function, Origin always reads as our own, whoever actually sent it. A check
-    // against it would pass for the attacker too: not bypassed, just blind.
+    // With the first, Origin always reads as our own, whoever actually sent it. With
+    // the second the browser's own Origin does arrive — but a request that carries
+    // none, or one that is not a URL (the opaque "null" a sandboxed frame sends), is
+    // given the host's own, and that is just the shape a forged request can take. A check against Origin
+    // would pass for the attacker too: not bypassed, just blind.
+    //
+    // Origin is still read in do_token, but for another purpose: where the "web"
+    // application is called without a secret and one is filled in for it, the Origin
+    // has to be in that application's javascript_origins. That is a list match for
+    // handing out a secret, not a defence against a forged request.
     //
     // What survives the proxy is the cookie jar. The consent screen mints a random
     // token, stores it in a SameSite=Strict __Host- cookie and echoes it in the form

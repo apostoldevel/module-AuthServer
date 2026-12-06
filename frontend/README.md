@@ -135,7 +135,7 @@ server {
 }
 ```
 
-> **Important:** in `location /oauth2/`, `proxy_set_header Origin "https://$host"` is required — the backend validates `Origin` against `javascript_origins` in the OAuth2 provider config. Do not set it in `location /api/`: there the browser's own `Origin` has to reach the backend, which checks it on requests that change data.
+> **Important:** the backend validates `Origin` against `javascript_origins` in the OAuth2 provider config, so in `location /oauth2/` `Origin` must be either pinned to the host, as above, or passed through. Pinning is enough while only this SPA signs in; a client that sends its own `Origin` (a web view in a native app, a page on another host) is then answered with `Access-Control-Allow-Origin` of the host, which its browser rejects. To serve such clients, pass the browser's `Origin` through, fall back to the host's own when it is not a URL (missing, or `null`), and list the origins in `javascript_origins`: `map $http_origin $oauth_origin { default "https://$host"; "~^[a-z][a-z0-9+.-]*://" $http_origin; }` in `http {}` and `proxy_set_header Origin $oauth_origin;` instead of the pinned line. Two things about that list: an origin in any client's list gets `Access-Control-Allow-Origin` with credentials from every module that answers CORS, so list only origins you trust; and a secret is filled in only for the `web` application, whose own list is the one `POST /oauth2/token` checks. Do not set it in `location /api/`: there the browser's own `Origin` has to reach the backend, which checks it on requests that change data.
 
 ### Step 3. Configure the backend
 

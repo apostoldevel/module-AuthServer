@@ -377,12 +377,16 @@ browser carries its cookies wherever it is sent, and `__Secure-AT` is `SameSite=
 so it rides along on a cross-site POST as well.
 
 > **Do not replace this with an `Origin` check.** It looks like the natural guard and
-> it is inert here: the deployment recipe these projects ship rewrites the header on
-> every `/oauth2/` request —
-> `location ^~ /oauth2/ { proxy_set_header Origin "https://$host"; }` — so by the time
-> the request arrives, `Origin` reads as the server's own whoever sent it. That
-> substitution cannot simply be removed either: handing the web client its
-> `client_secret` in `POST /oauth2/token` is built on it.
+> it is inert here: the proxy in front of the sign-in host decides what `Origin`
+> arrives. A recipe that overwrites it —
+> `location ^~ /oauth2/ { proxy_set_header Origin "https://$host"; }` — makes it read
+> as the server's own whoever sent it. A recipe that passes the browser's `Origin`
+> through and falls back to the host's own when it is not a URL (missing, or `null`)
+> lets the real value arrive, but gives the fallback to exactly the requests a forged
+> one can look like. `Origin` is still read in `POST /oauth2/token`, where the `web`
+> application, called without a secret, has one filled in: the `Origin` must then be
+> in that application's `javascript_origins`. That is a list match for handing out a
+> secret, not a guard against a forged request.
 
 The consent screen and the authorization server must be served from the **same
 origin**. The module's own SPA assumes this (`VITE_API_HOST` empty), and the cookie
@@ -485,8 +489,8 @@ limit_req_zone $binary_remote_addr zone=auth_consent:10m rate=10r/m;
 location = /oauth2/consent {
     limit_req zone=auth_consent burst=5 nodelay;
     proxy_pass $backend_upstream;
-    # keep the Origin rewrite from the surrounding block — POST /oauth2/token
-    # depends on it; the consent guard deliberately does not.
+    # keep the Origin handling of the surrounding block — POST /oauth2/token
+    # reads it; the consent guard deliberately does not.
 }
 ```
 

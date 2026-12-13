@@ -2344,6 +2344,22 @@ void AuthServer::issue_authorization_code(const HttpRequest& req, HttpResponse& 
 
                     if (code < 0) code = 400;
 
+                    // A public client asked for a code without code_challenge, and
+                    // the database requires one. RFC 7636 §4.4.1 sends this
+                    // invalid_request to the client's redirect_uri (RFC 6749
+                    // §4.1.2.1), which was validated before the statement was
+                    // built — not to the site's error page. The database names the
+                    // cause in `reason`; a database that predates it leaves the
+                    // field out, and the request takes the route below as before.
+                    if (code == 400 && error == "invalid_request" &&
+                        json_string(err_obj, "reason") == "pkce_required") {
+                        redirect_client_error(r, target, "invalid_request",
+                                              "code_challenge is required for this client.",
+                                              req_state);
+                        conn->send_response(r);
+                        return;
+                    }
+
                     // prompt=none forbids a screen, so every outcome goes to the
                     // client on its own redirect_uri — not only the three that have
                     // a screen to skip. OpenID Connect Core §3.1.2.6 asks for this
@@ -2358,7 +2374,8 @@ void AuthServer::issue_authorization_code(const HttpRequest& req, HttpResponse& 
                     //
                     // The database's own message is not passed on: it names schemas,
                     // functions and sometimes values, and this text ends up in the
-                    // client's address bar. Same policy as the branch above.
+                    // client's address bar. Same policy as the failed-statement branch at the
+                    // top of this callback.
                     if (silent) {
                         std::string_view client_error = error;
                         std::string_view desc =

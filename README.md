@@ -534,6 +534,11 @@ verifier.
 so a module with PKCE answers requests without it on a database that predates PKCE as well. Update the database
 first all the same: a PKCE request, and a public client, need it.
 
+A public client that asks for a code without `code_challenge` is answered on its `redirect_uri` with
+`error=invalid_request` and the request's `state` (RFC 7636 §4.4.1). The module recognises this refusal by
+`error.reason = "pkce_required"` in the answer of `daemon.authorization_code`; a database that does not send the
+field sends the refusal to the site's error page, as before.
+
 ### Sign-in by a one-time code
 
 An application with its own sign-in screen (a first-party client) signs a user in by a code sent by SMS, without a
@@ -611,7 +616,7 @@ Authorization Code is one of the most commonly used grant types because it is we
 | access_type | `access_type` | **Recommended.** Specifies whether your application can refresh access tokens when the user is not present in the browser. Accepted values: `online` (default) and `offline`. |
 | state | `state` | **Recommended.** A set of random characters that will be returned by the server to the client (used to protect against replay attacks). |
 | prompt | `prompt` | **Optional.** Controls the screen shown to the user. Accepted values: `signin`, `secret` (password page), `consent`, `select_account`, `none`. Omitted: a signed-in user gets a code without seeing any screen; otherwise the identifier page. `secret` — the password-entry page (`oauth2.secret`); `consent` — the consent screen (`oauth2.consent`); `signin` and `select_account` — the identifier page even when a session already exists. |
-| code_challenge | `code_challenge` | **Optional; required for a public client.** PKCE ([RFC 7636](https://tools.ietf.org/html/rfc7636)): `BASE64URL(SHA256(code_verifier))` without padding, 43 characters. Carried through the sign-in and consent screens and stored with the code. |
+| code_challenge | `code_challenge` | **Optional; required for a public client.** PKCE ([RFC 7636](https://tools.ietf.org/html/rfc7636)): `BASE64URL(SHA256(code_verifier))` without padding, 43 characters. Carried through the sign-in and consent screens and stored with the code. A public client's request without it is answered with `error=invalid_request` on `redirect_uri`. |
 | code_challenge_method | S256 | **Required with `code_challenge`.** Only `S256` is accepted; `plain`, any other value, a method without a challenge or a challenge without a method is answered with `error=invalid_request` on `redirect_uri`. |
 
 **Example request:**

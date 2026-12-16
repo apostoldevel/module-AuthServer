@@ -38,6 +38,7 @@ Key characteristics:
 |--------|--------------|---------------|
 | `token` | Parses `client_id`/`client_secret` from body or `Authorization: Basic` header. For the `web` app sent without a secret: validates `redirect_uri` and `javascript_origins` against provider config and fills the secret in; never for `service`, whose callers send it. Without a secret otherwise, only `authorization_code` and `refresh_token` of a client of this installation go on to the database, which accepts them from a public client only (see [Public clients and PKCE](#public-clients-and-pkce)); every other grant is `400 invalid_request`. Parameters are read from the **body** only: an empty body is `400 invalid_request`, whatever the query string holds. Calls DB with full payload as JSONB. | `daemon.token(client_id, client_secret, payload::jsonb, agent, host)` |
 | `consent` | The answer to the consent screen. Requires a request **body**, a `response_type` of `code`, a live session, and a double-submit token: the `__Host-CT` cookie must equal the `consent_token` field. Records the consent, then issues the code and redirects to `redirect_uri?code=&state=`. | `daemon.authorization_code(…, consent := true)` |
+| `deny` | "Deny" on the consent screen. The same checks as `consent` — body, client, `redirect_uri`, `scope`, double-submit token — but no session is needed. Redirects to `redirect_uri?error=access_denied&error_description=&state=`. Records nothing. | None |
 | `identifier` | Same as GET identifier. | `daemon.identifier(token, value)` |
 | `revoke` | Closes the session a token belongs to — that session only. **With a body** it is RFC 7009 token revocation: `token` in the body (never the query string), an access, refresh or id token; `token_type_hint` is accepted and searched past (§2.1) — `daemon.session_revoke` (db-platform 1.2.32 or later) looks the token up among live access, refresh and id tokens; a token found closes its session and every token issued with it; no cookie is touched. `200` with an empty body whether the token was revoked or is unknown, expired, revoked already or an authorization code (§2.2) — an expired access token therefore leaves its session alive: to end it, send the refresh token; `400 invalid_request` for a token that contains a space (a `+` sent unencoded in a form body decodes to one — send it as `%2B`) or any other byte outside printable ASCII (a trailing line feed among them), or is longer than 8192 bytes; `503 temporarily_unavailable` on any failure, the token then to be taken as still valid (§2.2.1). **Without a body** it is the browser's sign-out: the pair is read from `__Secure-AT`/`__Secure-RT`, with a refresh token present the pair first goes through `daemon.refresh_token` — an expired access token cannot close its session, and the database, not this host's clock, decides whether it has expired, and every credential cookie is erased on the answer. The browser form requires `__Host-SID` (`SameSite=Lax`, so a cross-site POST arrives without it) and, where the browser sends it, `Sec-Fetch-Site: same-origin` or `none` (Lax still rides along from a sibling subdomain); otherwise `400` with the cookies left alone. No client authentication — holding a token of the session is the entitlement. The browser form answers `200` with an empty body when the session is closed or the token is not a live one (RFC 7009 §2.2), `503 temporarily_unavailable` when the database could not be asked. Either form answers `503` when the database has not answered within 10 s. | `daemon.session_revoke(token, hint)` (body form); `daemon.refresh_token(token, refresh)` (browser form with a refresh token), then `daemon.session_close(token)` (browser form) |
 
@@ -332,6 +333,10 @@ For recording the user's consent:
 ```http request
 POST /oauth2/consent
 ```
+For returning the user's refusal to the application:
+```http request
+POST /oauth2/deny
+```
 For obtaining an access token:
 ```http request
 POST /oauth2/token
@@ -400,6 +405,35 @@ guard depends on it.
 > — you disable the feature. `__Host-CT` can afford `Strict` precisely because it is
 > minted and spent within one origin.
 
+`POST /oauth2/deny` is the other answer to that screen. The page posts the same form
+to it, and the module, not the page, returns the browser to the application:
+
+| Field | Required | Notes |
+|-------|----------|-------|
+| `client_id` | yes | A client of the `default` provider |
+| `redirect_uri` | yes | Exactly one of the client's registered values |
+| `consent_token` | yes | Equal to the `__Host-CT` cookie |
+| `scope` | no | Checked against the client's list when present |
+| `state` | no | Returned to the application unchanged |
+
+The other fields of the consent form may be sent; each must be a string, and its value
+is not checked — `response_type`, `access_type` and the PKCE pair included. In a JSON
+body an optional field whose value is `null` counts as absent. The error
+is returned in the query string whatever the `response_type`. The answer is a redirect;
+on a site without `oauth2.error` an error is answered as JSON with the same code
+instead:
+
+| Outcome | Where the browser goes |
+|---------|------------------------|
+| The request is valid | `redirect_uri` with `error=access_denied`, `error_description` and, when it was sent, `state` |
+| No body, a field that is neither a string nor `null`, a missing `redirect_uri` or one that is not registered | `oauth2.error` with `code=400&error=invalid_request` |
+| Unknown client | `oauth2.error` with `code=401&error=invalid_client` |
+| A scope the client is not registered for | `oauth2.error` with `code=400&error=invalid_scope` |
+| The token is missing or does not match, or `Sec-Fetch-Site` is neither `same-origin` nor `none` | `oauth2.error` with `code=403&error=access_denied` |
+
+A module without this route answers `404`, so deploy the module no later than a page
+that posts to it.
+
 ### Consent screen location
 
 The page is named by `oauth2.consent` in `conf/sites/*.json`:
@@ -467,7 +501,7 @@ willing to mint a token first. What does disappear is the cost of a probe and th
 trail it left: minting a token wrote rows to `db.session` and `db.token`, so misuse
 was visible and countable; an anonymous POST writes nothing. Rate-limiting this route
 is now the only control over identifier enumeration — apply the recipe below to
-`/oauth2/identifier` as well as `/oauth2/consent`.
+`/oauth2/identifier` as well as `/oauth2/consent` and `/oauth2/deny`.
 
 Requires a `service` entry in `conf/oauth2/default.json`. Unauthenticated callers get
 `503 temporarily_unavailable` whenever no token is held: for about a second after a
@@ -478,10 +512,9 @@ Partly presented credentials are now ignored rather than refused: a `Session` he
 without `Secret`, or `X-Auth-Context: service` without the `__Secure-SAT` cookie, used
 to give 401 and now falls through to the anonymous path.
 
-**Rate-limit the endpoint.** `POST /oauth2/consent` is anonymous and reachable
-without a session, and every refusal writes a line to the log. Under the usual nginx
-recipe the route falls under the general `^~ /oauth2/` block, which typically has no
-limit of its own — an exact-match location wins over the prefix:
+**Rate-limit the endpoints.** Give `POST /oauth2/consent` and `POST /oauth2/deny` a
+limit each, in a location of its own — an exact-match location wins over the general
+`^~ /oauth2/` block:
 
 ```nginx
 limit_req_zone $binary_remote_addr zone=auth_consent:10m rate=10r/m;
@@ -493,6 +526,8 @@ location = /oauth2/consent {
     # reads it; the consent guard deliberately does not.
 }
 ```
+
+Repeat the block for `location = /oauth2/deny`.
 
 ### A note on `redirect_uri`
 

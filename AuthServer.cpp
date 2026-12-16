@@ -211,10 +211,11 @@ static constexpr const char* kCookieSRT = "__Secure-SRT";
 // plant a session for this host.
 static constexpr const char* kCookieSID = "__Host-SID";
 
-// Double-submit token for POST /oauth2/consent. Written by the consent screen and
-// echoed back in the form body; see do_consent for why it exists and why Origin
-// does not. The __Host- prefix is load-bearing: it forbids a Domain attribute, so
-// only this exact host can set the cookie — a sibling subdomain cannot plant one.
+// Double-submit token for POST /oauth2/consent and /oauth2/deny. Written by the
+// consent screen and echoed back in the form body; see from_consent_screen for why
+// it exists and why Origin does not. The __Host- prefix is load-bearing: it forbids
+// a Domain attribute, so only this exact host can set the cookie — a sibling
+// subdomain cannot plant one.
 static constexpr const char* kCookieConsentToken = "__Host-CT";
 
 // CSRF state for the external sign-in (RFC 6749 §10.12). The login screen mints it,
@@ -1273,6 +1274,8 @@ void AuthServer::do_post(const HttpRequest& req, HttpResponse& resp)
         do_identifier(req, resp);
     } else if (action == "consent") {
         do_consent(req, resp);
+    } else if (action == "deny") {
+        do_deny(req, resp);
     } else if (action == "revoke") {
         do_revoke(req, resp);
     } else {
@@ -1801,7 +1804,8 @@ void AuthServer::do_challenge(const HttpRequest& req, HttpResponse& resp)
 // Origin cannot be relied on to tell such a request apart: a proxy in front of
 // the sign-in host may overwrite it, and one that passes it through still gives a
 // request with none, or with one that is not a URL (the opaque "null"), the host's
-// own (see do_consent), so a forged request can read as ours. Two things can, and both are required:
+// own (see from_consent_screen), so a forged request can read as ours. Two things
+// can, and both are required:
 //
 //   - __Host-SID. It is SameSite=Lax, and a browser does not attach a Lax cookie
 //     to a cross-site POST, so its presence says the request came from this site.
@@ -2232,17 +2236,12 @@ const OAuthApp* AuthServer::validate_client(HttpResponse& resp,
     return app;
 }
 
-// ─── do_consent ─────────────────────────────────────────────────────────────
+// ─── read_consent_answer ────────────────────────────────────────────────────
 
-void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
+std::optional<AuthServer::ConsentAnswer>
+AuthServer::read_consent_answer(const HttpRequest& req, HttpResponse& resp,
+                                const std::string& redirect_err) const
 {
-    const auto host = get_host(req);
-    const auto* site = sites_.find(host);
-
-    const std::string redirect_identifier = site ? site->oauth2.identifier : "";
-    const std::string redirect_consent    = site ? site->oauth2.consent    : "";
-    const std::string redirect_err        = site ? site->oauth2.error      : "";
-
     // Body only. content_to_json falls back to the query string when the body is
     // empty, and a token that can arrive in a URL ends up in access logs, Referer
     // headers and browser history. The consent screen posts a form; anything else
@@ -2250,61 +2249,49 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
     if (req.body.empty()) {
         redirect_error(resp, redirect_err, 400, "invalid_request",
                        "The consent answer must be submitted as a request body.");
-        return;
+        return std::nullopt;
     }
 
     auto json = content_to_json(req);
 
     StringParams params(json);
-    const auto client_id     = params.get("client_id");
-    const auto redirect_uri  = params.get("redirect_uri");
-    const auto scope         = params.get("scope");
-    const auto state         = params.get("state");
-    const auto access_type   = params.get("access_type");
-    const auto response_type = params.get("response_type", "code");
-    const auto token_form    = params.get("consent_token");
-    const auto max_age       = params.get("max_age");
-    const auto code_challenge        = params.get("code_challenge");
-    const auto code_challenge_method = params.get("code_challenge_method");
+    ConsentAnswer answer;
+    answer.client_id             = params.get("client_id");
+    answer.redirect_uri          = params.get("redirect_uri");
+    answer.scope                 = params.get("scope");
+    answer.state                 = params.get("state");
+    answer.access_type           = params.get("access_type");
+    answer.response_type         = params.get("response_type", "code");
+    answer.consent_token         = params.get("consent_token");
+    answer.max_age               = params.get("max_age");
+    answer.code_challenge        = params.get("code_challenge");
+    answer.code_challenge_method = params.get("code_challenge_method");
 
     if (!params.ok()) {
         redirect_error(resp, redirect_err, 400, "invalid_request", params.message());
-        return;
+        return std::nullopt;
     }
 
-    if (redirect_uri.empty()) {
+    if (answer.redirect_uri.empty()) {
         redirect_error(resp, redirect_err, 400, "invalid_request",
                        "Parameter value redirect_uri cannot be empty.");
-        return;
+        return std::nullopt;
     }
 
-    auto* app = validate_client(resp, redirect_err, client_id, redirect_uri, scope);
-    if (!app)
-        return;
+    if (!validate_client(resp, redirect_err, answer.client_id, answer.redirect_uri,
+                         answer.scope))
+        return std::nullopt;
 
-    // Consent answers an authorization *code* request. Letting response_type through
-    // unchecked would mean a client that asked for an implicit token, was sent to the
-    // consent screen by prompt=consent, and came back here, silently receives a code
-    // instead — a different grant than the one it asked for.
-    if (response_type != "code") {
-        redirect_client_error(resp, redirect_uri, "unsupported_response_type",
-                              "Consent applies to the authorization code flow.", state);
-        return;
-    }
+    return answer;
+}
 
-    if (!access_type.empty() && access_type != "online" && access_type != "offline") {
-        redirect_client_error(resp, redirect_uri, "invalid_request",
-                              "Invalid access_type.", state);
-        return;
-    }
+// ─── from_consent_screen ────────────────────────────────────────────────────
 
-    // Checked again: the consent screen posts what it was given, and this is a
-    // request of its own.
-    if (const auto pkce = pkce_error(code_challenge, code_challenge_method); !pkce.empty()) {
-        redirect_client_error(resp, redirect_uri, "invalid_request", pkce, state);
-        return;
-    }
-
+bool AuthServer::from_consent_screen(const HttpRequest& req, HttpResponse& resp,
+                                     const std::string& redirect_err,
+                                     const ConsentAnswer& answer,
+                                     std::string_view action) const
+{
     // CSRF. A signed-in browser carries its cookies wherever a third-party page
     // sends it, and __Secure-AT is SameSite=None, so it rides along on a cross-site
     // POST as well. Something has to separate the user's own click on the consent
@@ -2340,10 +2327,12 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
     if (!fetch_site.empty() && fetch_site != "same-origin" && fetch_site != "none") {
         redirect_error(resp, redirect_err, 403, "access_denied",
                        "The request did not originate from the consent screen.");
-        return;
+        return false;
     }
 
     const auto token_cookie = req.cookie(kCookieConsentToken);
+
+    const auto& token_form  = answer.consent_token;
 
     if (token_cookie.empty() || token_form.empty() || token_cookie != token_form) {
         // The two refusals mean different things and the difference is worth having
@@ -2353,17 +2342,70 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
         // someone else's request. The user is told the same thing either way; there
         // is nothing for them to act on, and nothing to hand an attacker.
         if (token_cookie.empty() || token_form.empty()) {
-            log_.warn("[AuthServer] consent refused: token {} missing (client_id={})",
-                      token_cookie.empty() ? "cookie" : "form field", client_id);
+            log_.warn("[AuthServer] {} refused: token {} missing (client_id={})",
+                      action, token_cookie.empty() ? "cookie" : "form field",
+                      answer.client_id);
         } else {
-            log_.warn("[AuthServer] consent refused: token mismatch (client_id={})",
-                      client_id);
+            log_.warn("[AuthServer] {} refused: token mismatch (client_id={})",
+                      action, answer.client_id);
         }
 
         redirect_error(resp, redirect_err, 403, "access_denied",
                        "The request did not originate from the consent screen.");
+        return false;
+    }
+
+    return true;
+}
+
+// ─── do_consent ─────────────────────────────────────────────────────────────
+
+void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
+{
+    const auto host = get_host(req);
+    const auto* site = sites_.find(host);
+
+    const std::string redirect_identifier = site ? site->oauth2.identifier : "";
+    const std::string redirect_consent    = site ? site->oauth2.consent    : "";
+    const std::string redirect_err        = site ? site->oauth2.error      : "";
+
+    const auto answer = read_consent_answer(req, resp, redirect_err);
+    if (!answer)
+        return;
+
+    const auto& client_id     = answer->client_id;
+    const auto& redirect_uri  = answer->redirect_uri;
+    const auto& scope         = answer->scope;
+    const auto& state         = answer->state;
+    const auto& access_type   = answer->access_type;
+    const auto& code_challenge        = answer->code_challenge;
+    const auto& code_challenge_method = answer->code_challenge_method;
+
+    // Consent answers an authorization *code* request. Letting response_type through
+    // unchecked would mean a client that asked for an implicit token, was sent to the
+    // consent screen by prompt=consent, and came back here, silently receives a code
+    // instead — a different grant than the one it asked for.
+    if (answer->response_type != "code") {
+        redirect_client_error(resp, redirect_uri, "unsupported_response_type",
+                              "Consent applies to the authorization code flow.", state);
         return;
     }
+
+    if (!access_type.empty() && access_type != "online" && access_type != "offline") {
+        redirect_client_error(resp, redirect_uri, "invalid_request",
+                              "Invalid access_type.", state);
+        return;
+    }
+
+    // Checked again: the consent screen posts what it was given, and this is a
+    // request of its own.
+    if (const auto pkce = pkce_error(code_challenge, code_challenge_method); !pkce.empty()) {
+        redirect_client_error(resp, redirect_uri, "invalid_request", pkce, state);
+        return;
+    }
+
+    if (!from_consent_screen(req, resp, redirect_err, *answer, "consent"))
+        return;
 
     // The original request, so that whichever page we send the browser to can
     // resume the flow where it left off.
@@ -2404,8 +2446,29 @@ void AuthServer::do_consent(const HttpRequest& req, HttpResponse& resp)
     issue_authorization_code(req, resp, session, client_id, redirect_uri,
                              scope, state, access_type,
                              redirect_login, consent_page, redirect_err,
-                             /* consent */ true, max_age, /* silent */ false,
+                             /* consent */ true, answer->max_age, /* silent */ false,
                              code_challenge);
+}
+
+// ─── do_deny ────────────────────────────────────────────────────────────────
+
+void AuthServer::do_deny(const HttpRequest& req, HttpResponse& resp)
+{
+    const auto* site = sites_.find(get_host(req));
+    const std::string redirect_err = site ? site->oauth2.error : "";
+
+    const auto answer = read_consent_answer(req, resp, redirect_err);
+    if (!answer)
+        return;
+
+    if (!from_consent_screen(req, resp, redirect_err, *answer, "deny"))
+        return;
+
+    // Nothing to record and nobody to identify: a refusal needs no session, and an
+    // expired one must not turn "Deny" into a sign-in form. The rest of the request
+    // (response_type, access_type, PKCE) describes a code that will not be issued.
+    redirect_client_error(resp, answer->redirect_uri, "access_denied",
+                          "The user denied the request.", answer->state);
 }
 
 // ─── issue_authorization_code ───────────────────────────────────────────────

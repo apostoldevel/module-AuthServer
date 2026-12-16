@@ -67,7 +67,10 @@ function mintConsentToken(): string {
   return token
 }
 
-function handleAllow() {
+// Both answers go to the server: "consent" records the consent and returns a code
+// to the application, "deny" returns access_denied to it. Only the server knows the
+// client's registered addresses, so the page never navigates to redirect_uri itself.
+function submitAnswer(action: 'consent' | 'deny') {
   const fields: Record<string, string> = {
     client_id: props.params.client_id,
     redirect_uri: props.params.redirect_uri,
@@ -89,7 +92,7 @@ function handleAllow() {
   // there is nothing to read back here.
   const form = document.createElement('form')
   form.method = 'POST'
-  form.action = `${config.apiHost}/oauth2/consent`
+  form.action = `${config.apiHost}/oauth2/${action}`
 
   for (const [name, value] of Object.entries(fields)) {
     const input = document.createElement('input')
@@ -103,10 +106,6 @@ function handleAllow() {
   form.submit()
 }
 
-function handleDeny() {
-  const uri = new URL(props.params.redirect_uri)
-  uri.searchParams.set('error', 'access_denied')
-  if (props.params.state) uri.searchParams.set('state', props.params.state)
-  window.location.href = uri.toString()
-}
+const handleAllow = () => submitAnswer('consent')
+const handleDeny = () => submitAnswer('deny')
 </script>

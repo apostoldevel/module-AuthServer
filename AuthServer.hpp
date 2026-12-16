@@ -18,6 +18,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <chrono>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -42,6 +43,8 @@ class Application;
 //                             a user in by a one-time code sent by SMS and gets
 //                             an authorization code for /oauth2/token
 //   POST /oauth2/identifier — identifier lookup
+//   POST /oauth2/consent    — "Allow" on the consent screen: record it, issue a code
+//   POST /oauth2/deny       — "Deny" on the consent screen: access_denied to the client
 //   POST /oauth2/revoke     — RFC 7009 token revocation (access, refresh or id
 //                             token, its session closed with it), or the
 //                             browser's sign-out — see do_revoke below
@@ -98,8 +101,42 @@ private:
     /// carries its cookies wherever a third-party page sends it, and __Secure-AT is
     /// SameSite=None, so it rides along on a cross-site POST too. The Origin header
     /// cannot be the guard here — the ecosystem's own nginx recipe overwrites it on
-    /// every /oauth2/ request, so it always reads as ours. See do_consent.
+    /// every /oauth2/ request, so it always reads as ours. See from_consent_screen.
     void do_consent(const HttpRequest& req, HttpResponse& resp);
+
+    /// POST /oauth2/deny — the other answer to the consent screen. Checks the
+    /// request as do_consent does and returns access_denied to the client's
+    /// registered redirect_uri. Needs no session and asks the database nothing.
+    void do_deny(const HttpRequest& req, HttpResponse& resp);
+
+    /// What the consent screen posts with either answer.
+    struct ConsentAnswer
+    {
+        std::string client_id;
+        std::string redirect_uri;
+        std::string scope;
+        std::string state;
+        std::string access_type;
+        std::string response_type;
+        std::string consent_token;
+        std::string max_age;
+        std::string code_challenge;
+        std::string code_challenge_method;
+    };
+
+    /// Read the answer from the request body and validate its client, redirect_uri
+    /// and scope. Returns nullopt after filling @p resp with the error page; only
+    /// with a value may an error be sent to redirect_uri.
+    std::optional<ConsentAnswer> read_consent_answer(const HttpRequest& req,
+                                                     HttpResponse& resp,
+                                                     const std::string& redirect_err) const;
+
+    /// True when the answer was submitted by our own consent screen. Otherwise
+    /// fills @p resp with the error page and logs the refusal under @p action.
+    bool from_consent_screen(const HttpRequest& req, HttpResponse& resp,
+                             const std::string& redirect_err,
+                             const ConsentAnswer& answer,
+                             std::string_view action) const;
 
     /// POST /oauth2/revoke — close the session a token belongs to.
     ///

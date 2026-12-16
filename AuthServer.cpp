@@ -615,6 +615,39 @@ std::string AuthServer::get_public_key(std::string_view kid,
     return it != cache->second.keys.end() ? it->second : std::string();
 }
 
+// ─── sign-in providers ──────────────────────────────────────────────────────
+
+/// Whether @p app is a provider the sign-in screen offers: what GET
+/// /oauth2/providers lists, and what `provider` of an authorization request may name.
+static bool is_sign_in_provider(const OAuthApp& app)
+{
+    return app.external && app.name == WEB_APP;
+}
+
+/// The `provider` hint of an authorization request: the name of a listed sign-in
+/// provider, compared exactly. Absent, repeated or naming anything else — empty.
+/// A hint never fails the request: without one the user gets the ordinary form.
+static std::string provider_hint(const HttpRequest& req, const OAuthProviders& providers)
+{
+    const std::string* hint = nullptr;
+    for (const auto& [name, value] : req.params) {
+        if (name != "provider")
+            continue;
+        if (hint != nullptr)
+            return {};
+        hint = &value;
+    }
+
+    if (hint == nullptr || hint->empty())
+        return {};
+
+    for (const auto& app : providers.apps()) {
+        if (is_sign_in_provider(app) && app.provider == *hint)
+            return *hint;
+    }
+    return {};
+}
+
 // ─── do_get ─────────────────────────────────────────────────────────────────
 
 void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
@@ -846,8 +879,16 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
         // equivalent in the consent flow, so the asymmetry is by design, not a gap.
         const std::string login_base =
             wants_prompt("secret") ? redirect_secret : redirect_identifier;
-        const std::string redirect_login =
+        std::string redirect_login =
             login_base.empty() ? std::string() : login_base + query;
+
+        // The sign-in provider the application wants opened at once. For the sign-in
+        // page only, and last, so the rest of the request stays as it was. Not with
+        // prompt=secret: that asks for the password page.
+        if (!redirect_login.empty() && !wants_prompt("secret")) {
+            if (const auto hint = provider_hint(req, providers_); !hint.empty())
+                redirect_login += "&provider=" + url_encode(hint);
+        }
 
         // What the user will be asked to agree to. An empty scope is not "nothing" —
         // the database expands it to every scope there is — so resolve it here, to
@@ -1088,7 +1129,7 @@ void AuthServer::do_providers(const HttpRequest& req, HttpResponse& resp)
     nlohmann::json list = nlohmann::json::array();
 
     for (const auto& app : providers_.apps()) {
-        if (!app.external || app.name != WEB_APP)
+        if (!is_sign_in_provider(app))
             continue;
 
         // Explicit projection. Everything here is public: it ends up in the browser's

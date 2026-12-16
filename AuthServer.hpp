@@ -234,6 +234,10 @@ private:
     /// issues, with the attributes it issued them with.
     static void clear_secure_cookies(HttpResponse& resp);
 
+    /// Erase the cookie in which the sign-in page keeps the application request
+    /// of an external sign-in.
+    static void clear_request_cookie(HttpResponse& resp);
+
     // ── JWT ──────────────────────────────────────────────────────────────────
     std::string get_public_key(std::string_view kid,
                                std::string_view provider) const;
@@ -254,7 +258,8 @@ private:
                             const std::string& redirect,
                             const std::string& redirect_error,
                             const std::string& agent,
-                            const std::string& host);
+                            const std::string& host,
+                            bool has_request);
 
     void fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
                         const std::string& provider_name,

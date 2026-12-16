@@ -47,18 +47,22 @@ namespace apostol {
 class DeferredResponse {
 public:
     using TimeoutHandler = std::function<void(HttpResponse&)>;
+    using Finisher       = std::function<void(HttpResponse&)>;
 
     /// Wrap @p conn and arm a one-shot safety timer of @p window on @p loop. When
     /// it fires — only if nothing answered first — @p on_timeout fills the response
     /// (typically a 504) and it is sent through the same answer-once latch.
+    /// @p finish, when given, completes whichever response is sent — for what every
+    /// branch has to carry, such as an erased cookie.
     static std::shared_ptr<DeferredResponse>
     arm(std::shared_ptr<HttpConnection> conn,
         EventLoop& loop,
         std::chrono::milliseconds window,
-        TimeoutHandler on_timeout)
+        TimeoutHandler on_timeout,
+        Finisher finish = {})
     {
         auto self = std::shared_ptr<DeferredResponse>(
-            new DeferredResponse(std::move(conn), loop));
+            new DeferredResponse(std::move(conn), loop, std::move(finish)));
         // The loop owns the timer entry, the entry owns this lambda, the lambda
         // owns `self`: loop → callback → DeferredResponse. `self` holds only the
         // TimerId (an int), so there is no cycle; when the timer is cancelled or
@@ -86,7 +90,7 @@ public:
             return;
         answered_ = true;
         disarm();
-        conn_->send_response(response);
+        send(response);
     }
 
     /// The wrapped connection, for the rare branch that needs it beyond answering.
@@ -99,8 +103,8 @@ public:
     DeferredResponse& operator=(const DeferredResponse&) = delete;
 
 private:
-    DeferredResponse(std::shared_ptr<HttpConnection> conn, EventLoop& loop)
-        : conn_(std::move(conn)), loop_(loop) {}
+    DeferredResponse(std::shared_ptr<HttpConnection> conn, EventLoop& loop, Finisher finish)
+        : conn_(std::move(conn)), loop_(loop), finish_(std::move(finish)) {}
 
     /// The watchdog's own answer path — called only from inside the timer callback.
     ///
@@ -118,6 +122,13 @@ private:
             return;
         answered_ = true;
         timer_ = EventLoop::kInvalidTimer;   // it self-removes; forget the id
+        send(response);
+    }
+
+    void send(HttpResponse& response)
+    {
+        if (finish_)
+            finish_(response);
         conn_->send_response(response);
     }
 
@@ -131,6 +142,7 @@ private:
 
     std::shared_ptr<HttpConnection> conn_;
     EventLoop&                      loop_;
+    Finisher                        finish_;
     EventLoop::TimerId              timer_{EventLoop::kInvalidTimer};
     bool                            answered_{false};
 };

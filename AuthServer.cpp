@@ -19,6 +19,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
+#include <optional>
+#include <utility>
 
 
 namespace apostol
@@ -222,6 +225,14 @@ static constexpr const char* kCookieConsentToken = "__Host-CT";
 // not accompany. The login screen sets it (a browser lets script set a __Host-
 // cookie as long as it is Secure and Path=/), so nothing here writes it.
 static constexpr const char* kCookieOAuthState = "__Host-OAuthState";
+
+// The application request behind an external sign-in, so that an error at the
+// provider can be answered to the application. Written by the sign-in page, beside
+// the state cookie, only when the application itself named the provider: the user
+// then saw no form of ours to return to. Form-encoded: login (the state sent to
+// the provider), client_id, redirect_uri, state (the application's own). Read and
+// checked in provider_request(); erased on every verified return.
+static constexpr const char* kCookieOAuthRequest = "__Host-OAuthRequest";
 
 static constexpr int kCookieMaxAge      = 60 * 86400; // 60 days
 
@@ -595,6 +606,11 @@ void AuthServer::clear_secure_cookies(HttpResponse& resp)
     resp.set_cookie(kCookieSID, "", "/", -1, true, "Lax",  true);
 }
 
+void AuthServer::clear_request_cookie(HttpResponse& resp)
+{
+    resp.set_cookie(kCookieOAuthRequest, "", "/", -1, true, "Lax", true);
+}
+
 // ─── JWT ────────────────────────────────────────────────────────────────────
 
 std::string AuthServer::get_public_key(std::string_view kid,
@@ -646,6 +662,73 @@ static std::string provider_hint(const HttpRequest& req, const OAuthProviders& p
             return *hint;
     }
     return {};
+}
+
+/// Whether @p redirect_uri is registered for @p app, compared exactly.
+static bool is_registered_redirect_uri(const OAuthApp& app, std::string_view redirect_uri)
+{
+    return std::find(app.redirect_uris.begin(), app.redirect_uris.end(), redirect_uri)
+           != app.redirect_uris.end();
+}
+
+namespace {
+
+/// Where an error of an external sign-in is delivered: the application's
+/// registered redirect_uri and the state it sent.
+struct ProviderRequest
+{
+    std::string redirect_uri;
+    std::string state;
+};
+
+} // namespace
+
+/// Reads the kCookieOAuthRequest value @p cookie for the return whose verified
+/// state is @p login. Empty unless the cookie belongs to this very sign-in and
+/// names a client of the default provider with a redirect_uri registered for it;
+/// a repeated field or a NUL byte makes the whole value unusable.
+static std::optional<ProviderRequest> provider_request(std::string_view cookie,
+                                                       std::string_view login,
+                                                       const OAuthProviders& providers)
+{
+    std::map<std::string, std::string> fields;
+    while (!cookie.empty()) {
+        const auto part = cookie.substr(0, cookie.find('&'));
+        cookie.remove_prefix(std::min(part.size() + 1, cookie.size()));
+        if (part.empty())
+            continue;
+
+        const auto eq = part.find('=');
+        auto name  = url_decode(part.substr(0, eq));
+        auto value = eq == std::string_view::npos ? std::string()
+                                                  : url_decode(part.substr(eq + 1));
+        if (has_nul(name) || has_nul(value))
+            return std::nullopt;
+        if (!fields.emplace(std::move(name), std::move(value)).second)
+            return std::nullopt;
+    }
+
+    if (fields["login"].empty() || fields["login"] != login)
+        return std::nullopt;
+
+    const auto* app = providers.find_default_by_client_id(fields["client_id"]);
+    if (!app || !is_registered_redirect_uri(*app, fields["redirect_uri"]))
+        return std::nullopt;
+
+    return ProviderRequest{fields["redirect_uri"], fields["state"]};
+}
+
+/// The provider's error as the application sees it: a code and a text of ours.
+/// Only the outcomes that mean the same for the application keep their code; any
+/// other describes this server's own registration at the provider, not the
+/// application's request (RFC 6749 §4.1.2.1), and reads as server_error.
+static std::pair<std::string_view, std::string_view> provider_error(std::string_view error)
+{
+    if (error == "access_denied")
+        return {error, "The sign-in at the provider was cancelled or refused."};
+    if (error == "temporarily_unavailable")
+        return {error, "The sign-in provider is temporarily unavailable."};
+    return {"server_error", "The sign-in provider could not complete the request."};
 }
 
 // ─── do_get ─────────────────────────────────────────────────────────────────
@@ -1030,10 +1113,35 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
             return;
         }
 
+        // This sign-in is over, however it ends: the request kept for it goes with
+        // every answer below, the deferred ones included (see fetch_access_token).
+        const auto request_cookie = req.cookie(kCookieOAuthRequest);
+        const bool has_request = !request_cookie.empty();
+        if (has_request)
+            clear_request_cookie(resp);
+
         // Only now, past the gate: a provider error the browser carried back (the
         // provider echoed our state, so this is a real return), then the code.
         const auto& error = req.param("error");
         if (!error.empty()) {
+            // The application named the provider itself: the answer is its own. In
+            // any other case the user came from our form and gets the error page.
+            if (const auto request = provider_request(request_cookie, state, providers_)) {
+                const auto [client_error, description] = provider_error(error);
+                if (client_error != error)
+                    log_.warn("[AuthServer] oauth2 code: provider {} answered \"{}\", "
+                              "returned to the client as {}", shown(provider_name),
+                              shown(std::string_view(error).substr(0, 64)), client_error);
+                redirect_client_error(resp, request->redirect_uri, client_error,
+                                      description, request->state);
+                return;
+            }
+            // Named by the application, yet not answerable to it: say so, or the log
+            // reads the same as for a user who chose the provider on our form.
+            if (has_request)
+                log_.warn("[AuthServer] oauth2 code: provider {} answered an error, the "
+                          "client request kept for it is not valid: error page shown",
+                          shown(provider_name));
             redirect_error(resp, redirect_err, 400, error,
                            req.param("error_description"));
             return;
@@ -1061,7 +1169,7 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
         auto real_ip = get_real_ip(req);
         auto full_origin = get_protocol(req) + "://" + host;
         fetch_access_token(conn, *app, code, full_origin,
-                           redir, redirect_err, agent, real_ip);
+                           redir, redirect_err, agent, real_ip, has_request);
         return;
 
     } else if (action == "callback") {
@@ -2101,11 +2209,7 @@ const OAuthApp* AuthServer::validate_client(HttpResponse& resp,
     }
 
     // Validate redirect_uri
-    bool redirect_ok = false;
-    for (const auto& uri : app->redirect_uris) {
-        if (uri == redirect_uri) { redirect_ok = true; break; }
-    }
-    if (!redirect_ok) {
+    if (!is_registered_redirect_uri(*app, redirect_uri)) {
         redirect_error(resp, redirect_err, 400, "invalid_request",
                        fmt::format("Invalid parameter value for redirect_uri: "
                                    "Non-public domains not allowed: {}",
@@ -2922,10 +3026,13 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
                                     const std::string& redir,
                                     const std::string& redir_error,
                                     const std::string& agent,
-                                    const std::string& host)
+                                    const std::string& host,
+                                    bool has_request)
 {
     if (app.token_uri.empty()) {
         HttpResponse r;
+        if (has_request)
+            clear_request_cookie(r);
         redirect_error(r, redir_error, 400, "invalid_request",
                        "Parameter \"token_uri\" not found in provider configuration.");
         conn->send_response(r);
@@ -2958,7 +3065,8 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
         [this, redir_error](HttpResponse& r) {
             redirect_error(r, redir_error, 504, "server_error",
                            "The sign-in did not complete in time. Please start again.");
-        });
+        },
+        has_request ? clear_request_cookie : DeferredResponse::Finisher());
 
     fetch_.post(token_uri, post_body,
         {{"Content-Type", "application/x-www-form-urlencoded"}},

@@ -28,7 +28,7 @@ Key characteristics:
 | Action | What C++ does | Database call |
 |--------|--------------|---------------|
 | `authorize` / `auth` | Validates `client_id`, `redirect_uri`, `response_type`, `scope`, `access_type`, `prompt`. The client is looked up **among clients of the `default` provider only**. Then: with a live session (cookie `SID`, or the `sub` claim of `__Secure-AT`), `response_type=code` and no screen-naming `prompt` — asks the database for a code. It answers `consent_required` unless the user has already granted this client the requested scopes, in which case the browser goes to `oauth2.consent`; otherwise the code is issued and the browser redirected to `redirect_uri?code=&state=`. With `prompt=consent` — straight to `oauth2.consent`. Otherwise — to the login page (`oauth2.identifier` or `oauth2.secret`). | `daemon.authorization_code(session, client_id, redirect_uri, scope, state, access_type, agent, host, consent)` (only when a session is present) |
-| `code` | Receives authorization code from external provider redirect. For external providers (e.g. Google): makes a direct C++ HTTP call to the provider's `token_uri` to exchange the code for a token, then verifies the returned JWT. | `daemon.login(token, agent, host, origin)` |
+| `code` | Receives authorization code from external provider redirect. For external providers (e.g. Google): makes a direct C++ HTTP call to the provider's `token_uri` to exchange the code for a token, then verifies the returned JWT. An `error` from the provider goes to the application or to the `oauth2.error` page — see [Errors from an external provider](#errors-from-an-external-provider). | `daemon.login(token, agent, host, origin)` |
 | `callback` | Redirects to `oauth2.callback` from `conf/sites/*.json`. | None |
 | `identifier` | Extracts `value` from request body. Authenticates via: (1) `Authorization: Bearer` header, (2) `Session`+`Secret` headers, (3) cookie `__Secure-AT`/`__Secure-SAT` selected by `X-Auth-Context`, or (4) **nothing at all** — the login and registration screens ask this before anyone has signed in, so the module answers using its own service token (see below). | `daemon.identifier(token, value)` |
 
@@ -539,6 +539,42 @@ A public client that asks for a code without `code_challenge` is answered on its
 `error.reason = "pkce_required"` in the answer of `daemon.authorization_code`; a database that does not send the
 field sends the refusal to the site's error page, as before.
 
+### Errors from an external provider
+
+When the user cancels the sign-in at an external provider, or the provider refuses it, the browser returns to
+`/oauth2/code/<provider>` with `error`. Who receives the error depends on who chose the provider:
+
+* **The application named it** (`provider` in the authorization request): the browser is redirected to the application's
+  `redirect_uri` with `error`, `error_description` and the `state` the application sent (RFC 6749 §4.1.2.1).
+* **The user chose it on the sign-in page**, or there was no authorization request: the browser goes to the
+  `oauth2.error` page.
+
+The sign-in page tells the two apart by a cookie. When it follows the `provider` hint of a `response_type=code`
+request, it sets, beside `__Host-OAuthState`:
+
+```
+__Host-OAuthRequest=<fields>; Path=/; Secure; SameSite=Lax; Max-Age=1800
+```
+
+`<fields>` is form-encoded (`URLSearchParams`), at most 2048 bytes; a longer value is not set. For a provider chosen by
+the user the page erases the cookie.
+
+| Field | Value |
+| --- | --- |
+| `login` | The `state` sent to the provider, the same value as in `__Host-OAuthState`. |
+| `client_id` | The application's `client_id`. |
+| `redirect_uri` | The application's `redirect_uri`. |
+| `state` | The application's `state`; absent or empty when the application sent none, and then not returned. |
+
+The cookie is read after the returned `state` has been verified, and the application gets the error only if all of this
+holds: `login` equals the returned `state`, no field is repeated, no field contains a NUL byte, `client_id` is a client
+of the `default` provider, and `redirect_uri` exactly matches one registered for it. Otherwise the browser goes to the
+`oauth2.error` page. The cookie is erased on every return whose `state` was verified, a successful one included.
+
+The application receives `access_denied`, `temporarily_unavailable` or `server_error`; any other provider error is
+returned as `server_error` and written to the log. `error_description` is a text of this module, not the provider's.
+A failure after the provider has issued a code (the code exchange, `daemon.login`) is shown on the `oauth2.error` page.
+
 ### Sign-in by a one-time code
 
 An application with its own sign-in screen (a first-party client) signs a user in by a code sent by SMS, without a
@@ -616,7 +652,7 @@ Authorization Code is one of the most commonly used grant types because it is we
 | access_type | `access_type` | **Recommended.** Specifies whether your application can refresh access tokens when the user is not present in the browser. Accepted values: `online` (default) and `offline`. |
 | state | `state` | **Recommended.** A set of random characters that will be returned by the server to the client (used to protect against replay attacks). |
 | prompt | `prompt` | **Optional.** Controls the screen shown to the user. Accepted values: `signin`, `secret` (password page), `consent`, `select_account`, `none`. Omitted: a signed-in user gets a code without seeing any screen; otherwise the identifier page. `secret` — the password-entry page (`oauth2.secret`); `consent` — the consent screen (`oauth2.consent`); `signin` and `select_account` — the identifier page even when a session already exists. |
-| provider | `provider` | **Optional.** The external sign-in provider to open at once, by its `provider` name in `GET /oauth2/providers`. A hint: it is added to the redirect to the `oauth2.identifier` page, and that page decides whether to follow it. An unknown, empty or repeated value is dropped, as is any value with `prompt=secret`; the user then gets the ordinary sign-in form. It is not passed to the consent screen and does not affect a request answered without the sign-in page (a code issued to a live session, `prompt=none`, an error). A session that has to sign in again, for example by `max_age`, goes to the sign-in page with the hint. |
+| provider | `provider` | **Optional.** The external sign-in provider to open at once, by its `provider` name in `GET /oauth2/providers`. A hint: it is added to the redirect to the `oauth2.identifier` page, and that page decides whether to follow it. An unknown, empty or repeated value is dropped, as is any value with `prompt=secret`; the user then gets the ordinary sign-in form. It is not passed to the consent screen and does not affect a request answered without the sign-in page (a code issued to a live session, `prompt=none`, an error). A session that has to sign in again, for example by `max_age`, goes to the sign-in page with the hint. An error at the provider opened this way is returned to the application — see [Errors from an external provider](#errors-from-an-external-provider). |
 | code_challenge | `code_challenge` | **Optional; required for a public client.** PKCE ([RFC 7636](https://tools.ietf.org/html/rfc7636)): `BASE64URL(SHA256(code_verifier))` without padding, 43 characters. Carried through the sign-in and consent screens and stored with the code. A public client's request without it is answered with `error=invalid_request` on `redirect_uri`. |
 | code_challenge_method | S256 | **Required with `code_challenge`.** Only `S256` is accepted; `plain`, any other value, a method without a challenge or a challenge without a method is answered with `error=invalid_request` on `redirect_uri`. |
 

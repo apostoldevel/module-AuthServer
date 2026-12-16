@@ -607,8 +607,9 @@ of the `default` provider, and `redirect_uri` exactly matches one registered for
 `oauth2.error` page. The cookie is erased on every return whose `state` was verified, a successful one included.
 
 The application receives `access_denied`, `temporarily_unavailable` or `server_error`; any other provider error is
-returned as `server_error` and written to the log. `error_description` is a text of this module, not the provider's.
-A failure after the provider has issued a code (the code exchange, `daemon.login`) is shown on the `oauth2.error` page.
+returned as `server_error`, and the log records the fact without the provider's value. `error_description` is a text of
+this module, not the provider's. A failure after the provider has issued a code (the code exchange, `daemon.login`) is
+shown on the `oauth2.error` page.
 
 ### Sign-in by a one-time code
 

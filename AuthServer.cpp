@@ -1129,10 +1129,11 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
             // any other case the user came from our form and gets the error page.
             if (const auto request = provider_request(request_cookie, state, providers_)) {
                 const auto [client_error, description] = provider_error(error);
+                // A fixed category: the value itself is the provider's free text.
                 if (client_error != error)
-                    log_.warn("[AuthServer] oauth2 code: provider {} answered \"{}\", "
-                              "returned to the client as {}", shown(provider_name),
-                              shown(std::string_view(error).substr(0, 64)), client_error);
+                    log_.warn("[AuthServer] oauth2 code: provider {} answered an "
+                              "unrecognised error, returned to the client as {}",
+                              shown(provider_name), client_error);
                 redirect_client_error(resp, request->redirect_uri, client_error,
                                       description, request->state);
                 return;

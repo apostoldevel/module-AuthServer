@@ -425,7 +425,7 @@ POST /oauth2/challenge
 | Исход | Куда уходит браузер |
 |-------|---------------------|
 | Запрос верен | `redirect_uri` с `error=access_denied`, `error_description` и, если он был прислан, `state` |
-| Нет тела, поле не строка и не `null`, `redirect_uri` не указан или не зарегистрирован | `oauth2.error` с `code=400&error=invalid_request` |
+| Нет тела, тело не объект JSON, поле не строка и не `null`, NUL-байт в любом поле, `redirect_uri` не указан или не зарегистрирован | `oauth2.error` с `code=400&error=invalid_request` |
 | Клиент неизвестен | `oauth2.error` с `code=401&error=invalid_client` |
 | Scope, которого нет у клиента | `oauth2.error` с `code=400&error=invalid_scope` |
 | Токена нет или он не совпал либо `Sec-Fetch-Site` не `same-origin` и не `none` | `oauth2.error` с `code=403&error=access_denied` |
@@ -511,10 +511,11 @@ client credentials по клиенту `service` из `conf/oauth2` и обно�
 
 **Ограничьте частоту обращений.** Задайте предел для `POST /oauth2/consent` и для
 `POST /oauth2/deny`, каждому в своём location: точное совпадение бьёт общий
-префиксный блок `^~ /oauth2/`:
+префиксный блок `^~ /oauth2/`. У каждого маршрута своя зона, а значит, свой счётчик:
 
 ```nginx
 limit_req_zone $binary_remote_addr zone=auth_consent:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=auth_deny:10m    rate=10r/m;
 
 location = /oauth2/consent {
     limit_req zone=auth_consent burst=5 nodelay;
@@ -522,9 +523,13 @@ location = /oauth2/consent {
     # обработку Origin из окружающего блока сохранить — её читает
     # POST /oauth2/token; заслон согласия на неё намеренно не опирается.
 }
-```
 
-Для `location = /oauth2/deny` блок повторяется.
+location = /oauth2/deny {
+    limit_req zone=auth_deny burst=5 nodelay;
+    proxy_pass $backend_upstream;
+    # та же обработка Origin, что выше
+}
+```
 
 ### Про `redirect_uri`
 

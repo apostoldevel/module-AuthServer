@@ -285,6 +285,19 @@ static std::string shown(std::string_view value)
     return out;
 }
 
+/// What a nlohmann::json exception says about itself, for a log line: the kind
+/// and the library's numeric id. what() is left out — a parse error quotes the
+/// text it stopped at, and that text is whatever the other side sent.
+static std::string json_failure(const nlohmann::json::exception& e)
+{
+    const char* kind = "other_error";
+    if (dynamic_cast<const nlohmann::json::parse_error*>(&e))            kind = "parse_error";
+    else if (dynamic_cast<const nlohmann::json::type_error*>(&e))        kind = "type_error";
+    else if (dynamic_cast<const nlohmann::json::out_of_range*>(&e))      kind = "out_of_range";
+    else if (dynamic_cast<const nlohmann::json::invalid_iterator*>(&e))  kind = "invalid_iterator";
+    return fmt::format("{} {}", kind, e.id);
+}
+
 void AuthServer::load_jwt_bearer(Application& app)
 {
     // Default false: the grant turns a third party's assertion into a session,
@@ -2933,14 +2946,14 @@ void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
             // times involved, and the caller puts error_description in a redirect —
             // where it reaches the address bar, the Referer of whatever loads next,
             // and the browser history.
-            log_.warn("[AuthServer] token expired: {}", e.what());
+            log_.warn("[AuthServer] token expired: {}", shown(e.what()));
             HttpResponse r;
             redirect_error(r, redir_error, 401, "invalid_token",
                            "The access token has expired.");
             deferred->respond(r);
             return;
         } catch (const JwtVerificationError& e) {
-            log_.warn("[AuthServer] token verification failed: {}", e.what());
+            log_.warn("[AuthServer] token verification failed: {}", shown(e.what()));
             HttpResponse r;
             redirect_error(r, redir_error, 401, "invalid_token",
                            "The access token could not be verified.");
@@ -2952,7 +2965,7 @@ void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
             // number of segments or broken base64 lands here. RFC 6750 §3.1 counts
             // "malformed" among the reasons for invalid_token and asks for 401 —
             // 400 called a rejected token a malformed request, which it is not.
-            log_.warn("[AuthServer] token rejected: {}", e.what());
+            log_.warn("[AuthServer] token rejected: {}", shown(e.what()));
             HttpResponse r;
             redirect_error(r, redir_error, 401, "invalid_token",
                            "The access token is malformed.");
@@ -3202,8 +3215,16 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
                         deferred->respond(r);
                     }
                 } catch (const std::exception& e) {
+                    // error_description lands in the address bar, and what() of a
+                    // parse error quotes the answer: a fixed text goes to the
+                    // client, the kind of failure to the log.
+                    const auto* je = dynamic_cast<const nlohmann::json::exception*>(&e);
+                    log_.error("[AuthServer] token exchange {}: processing the answer "
+                               "failed ({})", provider_name,
+                               je ? "json " + json_failure(*je) : shown(e.what()));
                     HttpResponse r;
-                    redirect_error(r, redir_error, 500, "server_error", e.what());
+                    redirect_error(r, redir_error, 500, "server_error",
+                                   "The authorization server could not complete the request.");
                     deferred->respond(r);
                 }
             } else {
@@ -3307,7 +3328,7 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
         {{"Authorization", app->userinfo_scheme + " " + access_token}},
         // on_done
         [this, deferred, redir, redir_error, provider_name, agent, host, origin,
-         uri, audience, subject, client_id](FetchResponse resp) {
+         audience, subject, client_id](FetchResponse resp) {
             HttpResponse r;
 
             if (resp.status_code != 200) {
@@ -3315,8 +3336,10 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
                 // its own business: it names an endpoint and a client that the
                 // end user has nothing to do with, and error_description ends
                 // up in the address bar.
-                log_.warn("[AuthServer] userinfo {}: {} {}", uri, resp.status_code,
-                          resp.body.substr(0, 256));
+                // Only the fact is logged: the body is the provider's text.
+                log_.warn("[AuthServer] userinfo {}: the provider answered {} "
+                          "({} bytes)", provider_name, resp.status_code,
+                          resp.body.size());
                 redirect_error(r, redir_error, 401, "invalid_token",
                                "The provider rejected the access token.");
                 deferred->respond(r);
@@ -3334,8 +3357,16 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
                 // RFC 6750 §3.1 names a token issued to another client among the
                 // reasons for invalid_token, and asks for 401.
                 if (issued_to.empty() || issued_to != client_id) {
-                    log_.warn("[AuthServer] userinfo {}: token issued to \"{}\", "
-                              "not to this application", provider_name, issued_to);
+                    // Two causes, told apart: a configuration that names a field
+                    // the answer does not carry, and a token of another client.
+                    // The value itself is the provider's and is not written.
+                    if (issued_to.empty())
+                        log_.warn("[AuthServer] userinfo {}: the answer has no usable "
+                                  "\"{}\" field", provider_name, shown(audience));
+                    else
+                        log_.warn("[AuthServer] userinfo {}: the \"{}\" field does "
+                                  "not match this application", provider_name,
+                                  shown(audience));
                     redirect_error(r, redir_error, 401, "invalid_token",
                                    "The access token was issued to another application.");
                     deferred->respond(r);
@@ -3375,8 +3406,16 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
                 login(deferred, redir, redir_error, agent, host, origin,
                       nlohmann::json{{"token_type", "Bearer"}, {"id_token", token}});
 
+            } catch (const nlohmann::json::exception& e) {
+                // A JSON failure while reading or using the answer; what() quotes the
+                // text, so the kind and id are logged instead.
+                log_.error("[AuthServer] userinfo {}: processing the answer failed "
+                           "(json {})", provider_name, json_failure(e));
+                redirect_error(r, redir_error, 500, "server_error",
+                               "The authorization server could not complete the request.");
+                deferred->respond(r);
             } catch (const std::exception& e) {
-                log_.error("[AuthServer] userinfo {}: {}", provider_name, e.what());
+                log_.error("[AuthServer] userinfo {}: {}", provider_name, shown(e.what()));
                 redirect_error(r, redir_error, 500, "server_error",
                                "The authorization server could not complete the request.");
                 deferred->respond(r);

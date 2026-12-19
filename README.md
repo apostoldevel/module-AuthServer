@@ -426,7 +426,7 @@ instead:
 | Outcome | Where the browser goes |
 |---------|------------------------|
 | The request is valid | `redirect_uri` with `error=access_denied`, `error_description` and, when it was sent, `state` |
-| No body, a field that is neither a string nor `null`, a missing `redirect_uri` or one that is not registered | `oauth2.error` with `code=400&error=invalid_request` |
+| No body, a body that is not a JSON object, a field that is neither a string nor `null`, a NUL byte in any field, a missing `redirect_uri` or one that is not registered | `oauth2.error` with `code=400&error=invalid_request` |
 | Unknown client | `oauth2.error` with `code=401&error=invalid_client` |
 | A scope the client is not registered for | `oauth2.error` with `code=400&error=invalid_scope` |
 | The token is missing or does not match, or `Sec-Fetch-Site` is neither `same-origin` nor `none` | `oauth2.error` with `code=403&error=access_denied` |
@@ -514,10 +514,11 @@ to give 401 and now falls through to the anonymous path.
 
 **Rate-limit the endpoints.** Give `POST /oauth2/consent` and `POST /oauth2/deny` a
 limit each, in a location of its own — an exact-match location wins over the general
-`^~ /oauth2/` block:
+`^~ /oauth2/` block. Each route has its own zone, so each has its own counter:
 
 ```nginx
 limit_req_zone $binary_remote_addr zone=auth_consent:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=auth_deny:10m    rate=10r/m;
 
 location = /oauth2/consent {
     limit_req zone=auth_consent burst=5 nodelay;
@@ -525,9 +526,13 @@ location = /oauth2/consent {
     # keep the Origin handling of the surrounding block — POST /oauth2/token
     # reads it; the consent guard deliberately does not.
 }
-```
 
-Repeat the block for `location = /oauth2/deny`.
+location = /oauth2/deny {
+    limit_req zone=auth_deny burst=5 nodelay;
+    proxy_pass $backend_upstream;
+    # the same Origin handling as above
+}
+```
 
 ### A note on `redirect_uri`
 

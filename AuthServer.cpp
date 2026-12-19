@@ -272,17 +272,39 @@ static bool is_list_separator(char c)
     return c == ',' || std::isspace(static_cast<unsigned char>(c));
 }
 
+/// The most of a value a log line carries; the rest is counted, not written.
+static constexpr std::size_t kShownLimit = 256;
+
 /// @p value for a log line: a byte outside printable ASCII as \xNN, so that a
-/// value from the environment cannot break the line or forge another.
+/// value from the environment cannot break the line or forge another, and no
+/// more than kShownLimit bytes of it, followed by the full length.
 static std::string shown(std::string_view value)
 {
+    const auto head = value.substr(0, kShownLimit);
     std::string out;
-    out.reserve(value.size());
-    for (unsigned char c : value) {
+    out.reserve(head.size() + 32);
+    for (unsigned char c : head) {
         if (c >= 0x20 && c < 0x7f) out += static_cast<char>(c);
         else out += fmt::format("\\x{:02x}", c);
     }
+    if (head.size() < value.size())
+        out += fmt::format("... ({} bytes)", value.size());
     return out;
+}
+
+/// An endpoint address for a log line: the query, the fragment and any
+/// user:password@ of the authority cut off, since a configured address may
+/// carry a key there.
+static std::string endpoint_shown(std::string_view uri)
+{
+    uri = uri.substr(0, uri.find_first_of("?#"));
+    const auto scheme = uri.find("://");
+    const auto start = scheme == std::string_view::npos ? 0 : scheme + 3;
+    const auto path = uri.find('/', start);
+    const auto at = uri.substr(0, path).rfind('@');
+    if (at != std::string_view::npos && at >= start)
+        return shown(uri.substr(0, start)) + shown(uri.substr(at + 1));
+    return shown(uri);
 }
 
 /// What a nlohmann::json exception says about itself, for a log line: the kind
@@ -297,6 +319,29 @@ static std::string json_failure(const nlohmann::json::exception& e)
     else if (dynamic_cast<const nlohmann::json::invalid_iterator*>(&e))  kind = "invalid_iterator";
     return fmt::format("{} {}", kind, e.id);
 }
+
+/// An exception for a log line: a JSON one by its kind and id (see
+/// json_failure), any other by its text, through shown().
+static std::string failure_shown(const std::exception& e)
+{
+    if (const auto* je = dynamic_cast<const nlohmann::json::exception*>(&e))
+        return "json " + json_failure(*je);
+    return shown(e.what());
+}
+
+/// Whether @p error is one of the codes RFC 6749 §5.2 gives a token endpoint.
+/// Only such a code is passed on from a provider's refusal; anything else it
+/// sends is its own text.
+static bool is_token_error_code(std::string_view error)
+{
+    return error == "invalid_request" || error == "invalid_client"
+        || error == "invalid_grant" || error == "unauthorized_client"
+        || error == "unsupported_grant_type" || error == "invalid_scope";
+}
+
+/// error_description of a redirect whose cause is in the log.
+static constexpr std::string_view kServerFailure =
+    "The authorization server could not complete the request.";
 
 void AuthServer::load_jwt_bearer(Application& app)
 {
@@ -2986,9 +3031,12 @@ void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
                 HttpResponse r;
 
                 if (results.empty() || !results[0].ok()) {
-                    auto msg = results.empty() ? "no results"
-                                               : results[0].error_message();
-                    redirect_error(r, redir_error, 500, "server_error", msg);
+                    // The server's text goes to the log, not into the redirect:
+                    // error_description reaches the address bar and the history.
+                    log_.error("[AuthServer] login: {}",
+                               results.empty() ? std::string("no results")
+                                               : shown(results[0].error_message()));
+                    redirect_error(r, redir_error, 500, "server_error", kServerFailure);
                     deferred->respond(r);
                     return;
                 }
@@ -3034,9 +3082,8 @@ void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
                             // of an arbitrary exception, which names schemas,
                             // functions and sometimes values, and error_description
                             // ends up in the address bar and the browser history.
-                            log_.error("[AuthServer] login: {}", error_message);
-                            redirect_error(r, redir_error, 500, "server_error",
-                                           "The authorization server could not complete the request.");
+                            log_.error("[AuthServer] login: {}", shown(error_message));
+                            redirect_error(r, redir_error, 500, "server_error", kServerFailure);
                             break;
                         default:
                             redirect_error(r, redir_error, 400, "invalid_request", error_message);
@@ -3074,24 +3121,29 @@ void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
                     redirect(r, redirect_url);
 
                 } catch (const std::exception& e) {
-                    redirect_error(r, redir_error, 500, "server_error", e.what());
+                    // The answer holds the issued tokens, and what() of a parse
+                    // error quotes it: the kind of failure is logged, not the text.
+                    log_.error("[AuthServer] login: processing the answer failed ({})",
+                               failure_shown(e));
+                    redirect_error(r, redir_error, 500, "server_error", kServerFailure);
                 }
 
                 deferred->respond(r);
             },
             // on_exception
-            [deferred, redir_error](std::string_view error) {
+            [this, deferred, redir_error](std::string_view error) {
+                log_.error("[AuthServer] login: {}", shown(error));
                 HttpResponse r;
                 redirect_error(r, redir_error, 503, "temporarily_unavailable",
                                "Temporarily unavailable.");
                 deferred->respond(r);
-                (void)error;
             },
             /*quiet=*/true);
 
     } catch (const std::exception& e) {
+        log_.error("[AuthServer] login: {}", failure_shown(e));
         HttpResponse r;
-        redirect_error(r, redir_error, 500, "server_error", e.what());
+        redirect_error(r, redir_error, 500, "server_error", kServerFailure);
         deferred->respond(r);
     }
 }
@@ -3145,10 +3197,13 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
         },
         has_request ? clear_request_cookie : DeferredResponse::Finisher());
 
+    auto endpoint = endpoint_shown(token_uri);
+
     fetch_.post(token_uri, post_body,
         {{"Content-Type", "application/x-www-form-urlencoded"}},
         // on_done
-        [this, deferred, redir, redir_error, provider_name, agent, host, origin](FetchResponse resp) {
+        [this, deferred, redir, redir_error, provider_name, endpoint, agent, host,
+         origin](FetchResponse resp) {
             // Extract hostname from origin for cookie domain
             std::string hostname;
             auto scheme_end = origin.find("://");
@@ -3218,34 +3273,48 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
                     // error_description lands in the address bar, and what() of a
                     // parse error quotes the answer: a fixed text goes to the
                     // client, the kind of failure to the log.
-                    const auto* je = dynamic_cast<const nlohmann::json::exception*>(&e);
                     log_.error("[AuthServer] token exchange {}: processing the answer "
-                               "failed ({})", provider_name,
-                               je ? "json " + json_failure(*je) : shown(e.what()));
+                               "failed ({})", provider_name, failure_shown(e));
                     HttpResponse r;
-                    redirect_error(r, redir_error, 500, "server_error",
-                                   "The authorization server could not complete the request.");
+                    redirect_error(r, redir_error, 500, "server_error", kServerFailure);
                     deferred->respond(r);
                 }
             } else {
+                // The provider refused the exchange. Its status is passed on, and
+                // its error only when it is a code RFC 6749 §5.2 defines;
+                // error_description and any other text are the provider's own and
+                // reach neither the redirect nor the log.
                 std::string error = "server_error";
-                std::string error_desc = "Token exchange failed.";
+                const char* kind = "no error code, sent as";
                 try {
-                    auto json = nlohmann::json::parse(resp.body);
-                    error = json.value("error", "server_error");
-                    error_desc = json.value("error_description",
-                                            "Token exchange failed.");
-                } catch (...) {}
+                    const auto json = nlohmann::json::parse(resp.body);
+                    const auto it = json.is_object() ? json.find("error") : json.end();
+                    if (it != json.end() && it->is_string()) {
+                        if (is_token_error_code(it->get_ref<const std::string&>())) {
+                            error = it->get<std::string>();
+                            kind = "error";
+                        } else {
+                            kind = "an error code outside RFC 6749, sent as";
+                        }
+                    }
+                } catch (const std::exception&) {}
 
+                log_.warn("[AuthServer] token exchange {}: {} answered {} ({} bytes, "
+                          "{} {})", provider_name, endpoint, resp.status_code,
+                          resp.body.size(), kind, error);
                 HttpResponse r;
-                redirect_error(r, redir_error, resp.status_code, error, error_desc);
+                redirect_error(r, redir_error, resp.status_code, error,
+                               "Token exchange failed.");
                 deferred->respond(r);
             }
         },
         // on_error
-        [deferred, redir_error](std::string_view error) {
+        [this, deferred, redir_error, provider_name, endpoint](std::string_view error) {
+            log_.error("[AuthServer] token exchange {}: request to {} failed: {}",
+                       provider_name, endpoint, shown(error));
             HttpResponse r;
-            redirect_error(r, redir_error, 500, "server_error", error);
+            redirect_error(r, redir_error, 500, "server_error",
+                           "The identity provider could not be reached.");
             deferred->respond(r);
         });
 }
@@ -3328,7 +3397,7 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
         {{"Authorization", app->userinfo_scheme + " " + access_token}},
         // on_done
         [this, deferred, redir, redir_error, provider_name, agent, host, origin,
-         audience, subject, client_id](FetchResponse resp) {
+         audience, subject, client_id, endpoint = endpoint_shown(uri)](FetchResponse resp) {
             HttpResponse r;
 
             if (resp.status_code != 200) {
@@ -3337,9 +3406,8 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
                 // end user has nothing to do with, and error_description ends
                 // up in the address bar.
                 // Only the fact is logged: the body is the provider's text.
-                log_.warn("[AuthServer] userinfo {}: the provider answered {} "
-                          "({} bytes)", provider_name, resp.status_code,
-                          resp.body.size());
+                log_.warn("[AuthServer] userinfo {}: {} answered {} ({} bytes)",
+                          provider_name, endpoint, resp.status_code, resp.body.size());
                 redirect_error(r, redir_error, 401, "invalid_token",
                                "The provider rejected the access token.");
                 deferred->respond(r);
@@ -3365,8 +3433,8 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
                                   "\"{}\" field", provider_name, shown(audience));
                     else
                         log_.warn("[AuthServer] userinfo {}: the \"{}\" field does "
-                                  "not match this application", provider_name,
-                                  shown(audience));
+                                  "not match this application (client_id \"{}\")",
+                                  provider_name, shown(audience), shown(client_id));
                     redirect_error(r, redir_error, 401, "invalid_token",
                                    "The access token was issued to another application.");
                     deferred->respond(r);
@@ -3422,9 +3490,13 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
             }
         },
         // on_error
-        [deferred, redir_error](std::string_view error) {
+        [this, deferred, redir_error, provider_name,
+         endpoint = endpoint_shown(uri)](std::string_view error) {
+            log_.error("[AuthServer] userinfo {}: request to {} failed: {}",
+                       provider_name, endpoint, shown(error));
             HttpResponse r;
-            redirect_error(r, redir_error, 500, "server_error", error);
+            redirect_error(r, redir_error, 500, "server_error",
+                           "The identity provider could not be reached.");
             deferred->respond(r);
         });
 }

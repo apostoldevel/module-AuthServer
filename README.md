@@ -614,7 +614,10 @@ of the `default` provider, and `redirect_uri` exactly matches one registered for
 The application receives `access_denied`, `temporarily_unavailable` or `server_error`; any other provider error is
 returned as `server_error`, and the log records the fact without the provider's value. `error_description` is a text of
 this module, not the provider's. A failure after the provider has issued a code (the code exchange, `daemon.login`) is
-shown on the `oauth2.error` page.
+shown on the `oauth2.error` page. There, too, `error_description` is a text of this module: a refused code exchange
+passes on the provider's HTTP status, and its `error` only when that is a code of RFC 6749 §5.2 (otherwise
+`server_error`); the provider's description is dropped; a transport failure and a database message go to the log, escaped and cut at
+256 bytes.
 
 ### Sign-in by a one-time code
 

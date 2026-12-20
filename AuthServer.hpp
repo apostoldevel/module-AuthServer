@@ -280,7 +280,15 @@ private:
                                std::string_view provider) const;
 
     // ── External providers ──────────────────────────────────────────────────
+    // Keep the cookie with the verified provider state until the database
+    // answers. Check the client and its registered URI at redirect time.
+    struct ProviderReturn {
+        std::string request_cookie;
+        std::string login_state;
+    };
+
     void login(std::shared_ptr<DeferredResponse> deferred,
+               const ProviderReturn& route,
                const std::string& redirect,
                const std::string& redirect_error,
                const std::string& agent,
@@ -296,9 +304,10 @@ private:
                             const std::string& redirect_error,
                             const std::string& agent,
                             const std::string& host,
-                            bool has_request);
+                            const ProviderReturn& route);
 
     void fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
+                        const ProviderReturn& route,
                         const std::string& provider_name,
                         const std::string& access_token,
                         const std::string& redir,

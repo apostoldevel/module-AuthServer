@@ -1229,7 +1229,7 @@ void AuthServer::do_get(const HttpRequest& req, HttpResponse& resp)
         auto real_ip = get_real_ip(req);
         auto full_origin = get_protocol(req) + "://" + host;
         fetch_access_token(conn, *app, code, full_origin,
-                           redir, redirect_err, agent, real_ip, has_request);
+                           redir, redirect_err, agent, real_ip, {request_cookie, state});
         return;
 
     } else if (action == "callback") {
@@ -2946,6 +2946,7 @@ void AuthServer::do_identifier(const HttpRequest& req, HttpResponse& resp)
 // ─── External providers ─────────────────────────────────────────────────────
 
 void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
+                       const ProviderReturn& route,
                        const std::string& redir,
                        const std::string& redir_error,
                        const std::string& agent,
@@ -3027,7 +3028,7 @@ void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
         // quiet: the statement carries the provider's JWT.
         pool_.execute(std::move(sql),
             // on_result
-            [this, deferred, redir, redir_error, hostname](std::vector<PgResult> results) {
+            [this, deferred, route, redir, redir_error, hostname](std::vector<PgResult> results) {
                 HttpResponse r;
 
                 if (results.empty() || !results[0].ok()) {
@@ -3085,6 +3086,23 @@ void AuthServer::login(std::shared_ptr<DeferredResponse> deferred,
                             log_.error("[AuthServer] login: {}", shown(error_message));
                             redirect_error(r, redir_error, 500, "server_error", kServerFailure);
                             break;
+                        case HttpStatus::bad_request:
+                            if (error_id == "ERR-400-075" || error_id == "ERR-400-076") {
+                                const bool missing = error_id == "ERR-400-075";
+                                const auto description = missing
+                                    ? "A confirmed phone number is required."
+                                    : "The phone number conflicts with an existing account.";
+                                if (const auto request = provider_request(
+                                        route.request_cookie, route.login_state, providers_)) {
+                                    redirect_client_error(r, request->redirect_uri,
+                                        missing ? "phone_not_confirmed" : "phone_conflict",
+                                        description, request->state);
+                                } else {
+                                    redirect_error(r, redir_error, 400, "invalid_request", description);
+                                }
+                                break;
+                            }
+                            [[fallthrough]];
                         default:
                             redirect_error(r, redir_error, 400, "invalid_request", error_message);
                             break;
@@ -3156,11 +3174,11 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
                                     const std::string& redir_error,
                                     const std::string& agent,
                                     const std::string& host,
-                                    bool has_request)
+                                    const ProviderReturn& route)
 {
     if (app.token_uri.empty()) {
         HttpResponse r;
-        if (has_request)
+        if (!route.request_cookie.empty())
             clear_request_cookie(r);
         redirect_error(r, redir_error, 400, "invalid_request",
                        "Parameter \"token_uri\" not found in provider configuration.");
@@ -3195,14 +3213,14 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
             redirect_error(r, redir_error, 504, "server_error",
                            "The sign-in did not complete in time. Please start again.");
         },
-        has_request ? clear_request_cookie : DeferredResponse::Finisher());
+        !route.request_cookie.empty() ? clear_request_cookie : DeferredResponse::Finisher());
 
     auto endpoint = endpoint_shown(token_uri);
 
     fetch_.post(token_uri, post_body,
         {{"Content-Type", "application/x-www-form-urlencoded"}},
         // on_done
-        [this, deferred, redir, redir_error, provider_name, endpoint, agent, host,
+        [this, deferred, route, redir, redir_error, provider_name, endpoint, agent, host,
          origin](FetchResponse resp) {
             // Extract hostname from origin for cookie domain
             std::string hostname;
@@ -3234,9 +3252,9 @@ void AuthServer::fetch_access_token(std::shared_ptr<HttpConnection> conn,
                                            && !id_token->get<std::string>().empty();
 
                     if (has_id_token) {
-                        login(deferred, redir, redir_error, agent, host, origin, json);
+                        login(deferred, route, redir, redir_error, agent, host, origin, json);
                     } else if (userinfo_app && !userinfo_app->userinfo_uri.empty()) {
-                        fetch_userinfo(deferred, provider_name,
+                        fetch_userinfo(deferred, route, provider_name,
                                        json.value("access_token", ""),
                                        redir, redir_error, agent, host, origin);
                     } else {
@@ -3355,6 +3373,7 @@ std::string claim_as_string(const nlohmann::json& obj, const std::string& key)
 // this with its aud claim; here the answer has to say it, and we have to look.
 
 void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
+                                const ProviderReturn& route,
                                 const std::string& provider_name,
                                 const std::string& access_token,
                                 const std::string& redir,
@@ -3396,7 +3415,7 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
     fetch_.get(uri,
         {{"Authorization", app->userinfo_scheme + " " + access_token}},
         // on_done
-        [this, deferred, redir, redir_error, provider_name, agent, host, origin,
+        [this, deferred, route, redir, redir_error, provider_name, agent, host, origin,
          audience, subject, client_id, endpoint = endpoint_shown(uri)](FetchResponse resp) {
             HttpResponse r;
 
@@ -3471,7 +3490,7 @@ void AuthServer::fetch_userinfo(std::shared_ptr<DeferredResponse> deferred,
 
                 auto token = sign_claims_jwt(*app, resp.body, sub);
 
-                login(deferred, redir, redir_error, agent, host, origin,
+                login(deferred, route, redir, redir_error, agent, host, origin,
                       nlohmann::json{{"token_type", "Bearer"}, {"id_token", token}});
 
             } catch (const nlohmann::json::exception& e) {
